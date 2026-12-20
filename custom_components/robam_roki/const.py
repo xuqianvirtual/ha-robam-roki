@@ -302,6 +302,7 @@ def resolve_levels(
 
 
 PLATFORMS = [
+    "switch",
     "fan",
     "light",
     "sensor",

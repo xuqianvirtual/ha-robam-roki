@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from .api import RokiClient, RokiError
-from .heater_control import ControlError, Request, owner_id
+from .heater_control import ControlError, PanelApproval, Request, owner_id
 from .heater_probe import eligible
 from .mqtt import GUID_LENGTH, HEATER_TLS_PORT, HeaterMqttClient, RokiMqttError, topic_for
 
@@ -167,6 +167,7 @@ class ManualSession:
         self, client: RokiClient, guid: str, request: Request, *,
         execute: bool, confirmed: bool, enabled: Callable[[], bool],
         report: Callable[[Snapshot], None],
+        approval: PanelApproval | None = None,
     ) -> Snapshot:
         mqtt = self.mqtt
         clock = asyncio.get_running_loop().time
@@ -191,6 +192,8 @@ class ManualSession:
                     started = clock()
                     before = await self.read(mqtt, report, strict=True)
                     request.check(before)
+                    if approval is not None and not approval.valid(guid, before):
+                        raise ControlError("状态已变化或现场确认已过期，请重新核对")
                     if (
                         self.mqtt is not mqtt or writer is not mqtt._writer or not mqtt.connected
                         or client.app_guid != mqtt.app_guid or client.app_guid_is_local
@@ -217,6 +220,7 @@ class ManualSession:
                         if (
                             writer is not mqtt._writer or self.mqtt is not mqtt or not mqtt.connected
                             or not enabled() or self.blocked or clock() - started > 4
+                            or (approval is not None and not approval.valid(guid, before))
                         ):
                             raise ControlError("发送前状态变化，已取消")
                         attempted = True

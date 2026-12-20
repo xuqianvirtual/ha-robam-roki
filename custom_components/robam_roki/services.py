@@ -31,7 +31,7 @@ from .draft import (
     draft_from_properties,
 )
 from .export import build_export_markdown, export_filename
-from .heater_control import MODES, OPERATIONS, ControlError, Request
+from .heater_control import MODES, OPERATIONS, ControlError, Request, direct_admin
 from .profiles import SOURCE_BUILTIN, match_profile
 
 _LOGGER = logging.getLogger(__name__)
@@ -74,15 +74,10 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         await _async_export_profile(hass, call)
 
     async def _handle_heater(call: ServiceCall) -> Any:
-        context = getattr(call, "context", None)
-        if not getattr(context, "user_id", None) or context.parent_id is not None:
-            raise ServiceValidationError("仅允许管理员直接操作热水器")
-        user = await hass.auth.async_get_user(context.user_id)
-        if not user or not user.is_admin or not user.is_active or user.system_generated:
-            raise ServiceValidationError("需要有效的管理员账号")
         data = call.data
-        selected = _select_device(hass, data.get("device_id"), None)
         try:
+            await direct_admin(hass, getattr(call, "context", None))
+            selected = _select_device(hass, data.get("device_id"), None)
             request = Request(data["operation"], data.get("temperature"), data.get("mode"))
             result = await selected.coordinator.async_heater_action(
                 selected.guid, request, execute=data.get("execute") is True,

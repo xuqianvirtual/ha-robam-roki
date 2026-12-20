@@ -249,12 +249,32 @@
         "name": "排风"
       }
     },
+    "button": {
+      "heater_confirm": {
+        "name": "现场确认无人用水（30 秒内操作一次）"
+      }
+    },
+    "switch": {
+      "heater_power": {
+        "name": "热水器电源"
+      }
+    },
     "select": {
+      "heater_mode": {
+        "name": "切换专业模式",
+        "state": {
+          "kitchen": "厨房",
+          "smart": "智感温"
+        }
+      },
       "gear": {
         "name": "档位"
       }
     },
     "number": {
+      "heater_setpoint": {
+        "name": "厨房调温"
+      },
       "countdown": {
         "name": "倒计时"
       }

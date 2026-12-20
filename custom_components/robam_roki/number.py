@@ -8,6 +8,7 @@ from typing import Any
 
 from homeassistant.components.number import NumberEntity, NumberMode
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import UnitOfTemperature
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -18,6 +19,8 @@ from .coordinator import RokiCoordinator
 from .devices import get_driver_for_device
 from .devices.base import experimental_attributes, platform_allows
 from .entity import RokiEntity
+from .heater_control import Request
+from .heater_panel import HeaterPanelEntity, panel_device
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -45,6 +48,9 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     coordinator: RokiCoordinator = entry.runtime_data.coordinator
+    if coordinator.devices and panel_device(coordinator, coordinator.devices[0]):
+        async_add_entities([HeaterSetpoint(coordinator, coordinator.devices[0])])
+        return
     async_add_entities(
         RokiHoodCountdown(coordinator, device)
         for device in coordinator.devices
@@ -54,6 +60,32 @@ async def async_setup_entry(
             coordinator,
         )
     )
+
+
+class HeaterSetpoint(HeaterPanelEntity, NumberEntity):
+    _attr_translation_key = "heater_setpoint"
+    _attr_icon = "mdi:thermometer"
+    _attr_native_min_value = 40
+    _attr_native_max_value = 42
+    _attr_native_step = 1
+    _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
+    _attr_mode = NumberMode.BOX
+
+    @property
+    def available(self) -> bool:
+        return super().available and self.allows(Request("set_temperature", 40))
+
+    @property
+    def native_value(self) -> int | None:
+        if self.prop("heater_work_mode_code") != 1:
+            return None
+        value = self.prop("target_water_temperature")
+        return value if value in (40, 41, 42) else None
+
+    async def async_set_native_value(self, value: float) -> None:
+        if type(value) not in (int, float) or value not in (40, 41, 42):
+            raise HomeAssistantError("请选择 40、41 或 42 °C")
+        await self._submit(Request("set_temperature", temperature=int(value)))
 
 
 class RokiHoodCountdown(RokiEntity, NumberEntity):

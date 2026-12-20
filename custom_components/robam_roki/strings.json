@@ -249,12 +249,32 @@
         "name": "Exhaust"
       }
     },
+    "button": {
+      "heater_confirm": {
+        "name": "Confirm on site that no hot water is in use (one action within 30 s)"
+      }
+    },
+    "switch": {
+      "heater_power": {
+        "name": "Heater power"
+      }
+    },
     "select": {
+      "heater_mode": {
+        "name": "Select heater mode",
+        "state": {
+          "kitchen": "Kitchen",
+          "smart": "Smart temperature"
+        }
+      },
       "gear": {
         "name": "Gear"
       }
     },
     "number": {
+      "heater_setpoint": {
+        "name": "Kitchen setpoint"
+      },
       "countdown": {
         "name": "Countdown"
       }

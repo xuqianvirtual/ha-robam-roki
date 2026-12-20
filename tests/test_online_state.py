@@ -19,6 +19,7 @@ import time
 import types
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -523,6 +524,58 @@ def test_ht_manual_action_scope_and_persistent_disarm():
     instance._report_heater(HT_ID, {"heater_read": "mqtt_ok", "last_reply": "t2", "fault_code": 0})
     assert not instance.entry.options["heater_manual"]
     assert sum("options" in update for update in updates) == 1
+
+
+@pytest.mark.parametrize("reason", ["timeout", "disconnect", "change", "shutdown", "off", "busy", "reuse"])
+async def test_ht_panel_one_use_and_revocation(reason):
+    snapshot = ht.decode(HT_ID, _ht_frame((3, 1), (10, 0), (13, 0), (15, 0), target=42))
+    instance = _poll_coordinator([HT_DEVICE], {HT_ID: snapshot})
+    instance.entry.options.update(heater_mqtt=True, heater_manual=True)
+    instance.async_update_listeners = Mock()
+    instance.async_set_updated_data = lambda values: setattr(instance, "data", values)
+    instance.async_start_push()
+    session = instance._heater_session
+    session.mqtt = types.SimpleNamespace(connected=True)
+    instance.async_heater_action = AsyncMock()
+    request = ht.Request("turn_off")
+    if reason in ("off", "busy"):
+        if reason == "off":
+            instance.entry.options["heater_manual"] = False
+        else:
+            session.next_write = asyncio.get_running_loop().time() + 5
+        with pytest.raises(ht.ControlError):
+            instance.confirm_heater_panel(HT_ID, "a")
+        assert not instance.heater_panel_armed(HT_ID)
+        return
+    instance.confirm_heater_panel(HT_ID, "a")
+    assert instance.heater_panel_armed(HT_ID)
+    timer = instance._heater_timer
+    with pytest.raises(ht.ControlError):
+        await instance.async_panel_action(HT_ID, "b", request)
+    instance.async_heater_action.assert_not_awaited()
+    if reason == "timeout":
+        assert 29 < timer.when() - asyncio.get_running_loop().time() <= 30
+        instance._clear_heater_approval()
+    elif reason == "disconnect":
+        instance._report_heater(HT_ID, {"heater_read": "mqtt_disconnected"})
+    elif reason == "change":
+        instance._report_heater(HT_ID, {**snapshot, "target_water_temperature": 40})
+    elif reason == "shutdown":
+        instance._mqtt_task = None
+        instance._mqtt = None
+        await instance.async_stop_push()
+    elif reason == "reuse":
+        await asyncio.gather(
+            instance.async_panel_action(HT_ID, "a", request),
+            instance.async_panel_action(HT_ID, "a", request),
+            return_exceptions=True,
+        )
+        instance.async_heater_action.assert_awaited_once()
+        assert instance.async_heater_action.await_args.kwargs["approval"].user_id == "a"
+    with pytest.raises(ht.ControlError):
+        await instance.async_panel_action(HT_ID, "a", request)
+    assert instance.async_heater_action.await_count == int(reason == "reuse")
+    assert timer.cancelled() and not instance.heater_panel_armed(HT_ID)
 
 
 def test_ht_mqtt_tlv():

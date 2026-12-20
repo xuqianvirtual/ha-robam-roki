@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from typing import Any
 
@@ -11,6 +12,42 @@ OPERATIONS = ("turn_on", "turn_off", "set_temperature", "set_mode")
 
 class ControlError(Exception):
     """Safe to show in the HA action dialog."""
+
+
+async def direct_admin(hass: Any, context: Any) -> str:
+    """Require the same direct administrator identity for actions and entities."""
+    if not getattr(context, "user_id", None) or context.parent_id is not None:
+        raise ControlError("仅允许管理员直接操作热水器")
+    user = await hass.auth.async_get_user(context.user_id)
+    if not user or not user.is_admin or not user.is_active or user.system_generated:
+        raise ControlError("需要有效的管理员账号")
+    return context.user_id
+
+
+def panel_state(snapshot: dict[str, Any]) -> tuple[Any, ...]:
+    """Ignore natural water temperature drift and poll metadata."""
+    return tuple(snapshot.get(k) for k in (
+        "heater_read", "heater_online", "heater_state", "water_heating",
+        "fault_code", "heater_recirculation", "heater_boost_enabled",
+        "heater_work_mode_code", "target_water_temperature", "heater_flow_signal",
+        "app_permission_hint",
+    ))
+
+
+@dataclass(frozen=True, slots=True)
+class PanelApproval:
+    """In-memory, single-use approval scoped to a device and administrator."""
+
+    guid: str
+    user_id: str
+    state: tuple[Any, ...]
+    expires: float
+
+    def valid(self, guid: str, snapshot: dict[str, Any]) -> bool:
+        return (
+            self.guid == guid and asyncio.get_running_loop().time() < self.expires
+            and self.state == panel_state(snapshot)
+        )
 
 
 def owner_id(rows: list[dict[str, Any]], guid: str, user: Any) -> int:

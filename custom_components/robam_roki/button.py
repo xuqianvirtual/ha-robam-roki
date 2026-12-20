@@ -36,6 +36,7 @@ from .devices.base import (
     experimental_attributes,
 )
 from .entity import RokiEntity
+from .heater_panel import HeaterPanelEntity, panel_device
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -92,12 +93,30 @@ async def async_setup_entry(
     coordinator: RokiCoordinator = entry.runtime_data.coordinator
     entities: list[ButtonEntity] = []
     for device in coordinator.devices:
+        if panel_device(coordinator, device):
+            entities.append(HeaterConfirmation(coordinator, device))
+            continue
         driver = get_driver_for_device(coordinator, device)
         entities.extend(
             RokiControlButton(coordinator, device, key)
             for key in pressable_capabilities(driver, coordinator)
         )
     async_add_entities(entities)
+
+
+class HeaterConfirmation(HeaterPanelEntity, ButtonEntity):
+    """Confirm one local action. Pressing alone never sends a command."""
+
+    _attr_translation_key = "heater_confirm"
+
+    @property
+    def icon(self) -> str:
+        if self.coordinator.heater_panel_armed(self._device_id):
+            return "mdi:lock-open-outline"
+        return "mdi:lock-outline"
+
+    async def async_press(self) -> None:
+        await self._submit()
 
 
 class RokiControlButton(RokiEntity, ButtonEntity):

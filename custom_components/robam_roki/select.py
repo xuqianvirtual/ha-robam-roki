@@ -29,6 +29,8 @@ from .coordinator import RokiCoordinator
 from .devices import get_driver_for_device
 from .devices.base import experimental_attributes, platform_allows
 from .entity import RokiEntity
+from .heater_control import MODES, Request
+from .heater_panel import HeaterPanelEntity, panel_device
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -45,6 +47,9 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     coordinator: RokiCoordinator = entry.runtime_data.coordinator
+    if coordinator.devices and panel_device(coordinator, coordinator.devices[0]):
+        async_add_entities([HeaterMode(coordinator, coordinator.devices[0])])
+        return
     async_add_entities(
         RokiHoodGearSelect(coordinator, device)
         for device in coordinator.devices
@@ -54,6 +59,26 @@ async def async_setup_entry(
             coordinator,
         )
     )
+
+
+class HeaterMode(HeaterPanelEntity, SelectEntity):
+    _attr_translation_key = "heater_mode"
+    _attr_icon = "mdi:water-thermometer-outline"
+    _attr_options = list(MODES)
+
+    @property
+    def available(self) -> bool:
+        return super().available and self.allows(Request("set_mode", mode="kitchen"))
+
+    @property
+    def current_option(self) -> str | None:
+        code = self.prop("heater_work_mode_code")
+        return next((label for label, number in MODES.items() if number == code), None)
+
+    async def async_select_option(self, option: str) -> None:
+        if option not in MODES:
+            raise HomeAssistantError("仅支持厨房和智感温")
+        await self._submit(Request("set_mode", mode=option))
 
 
 class RokiHoodGearSelect(RokiEntity, SelectEntity):

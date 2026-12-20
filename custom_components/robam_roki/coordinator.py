@@ -60,6 +60,7 @@ from .const import (
 from . import heater_mqtt, learn
 from .coordinator_learn import LearnMixin
 from .heater import FAULT_HISTORY, fault_history, is_ht520, next_fault_history, read_heaters
+from .heater_control import ControlError, PanelApproval, Request, panel_state
 from .mqtt import (
     CMD_FAN_LEVEL,
     CMD_FAN_LIGHT,
@@ -1174,20 +1175,78 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
                 self.entry, options={**self.entry.options, CONF_HEATER_MANUAL: False}
             )
 
+    _heater_approval: PanelApproval | None = None
+    _heater_timer: asyncio.TimerHandle | None = None
+
+    def _clear_heater_approval(self, *, notify: bool = True) -> None:
+        if self._heater_timer is not None:
+            self._heater_timer.cancel()
+            self._heater_timer = None
+        if self._heater_approval is not None:
+            self._heater_approval = None
+            if notify and not self._stopping:
+                self.async_update_listeners()
+
+    def heater_panel_ready(self, guid: str) -> bool:
+        session = getattr(self, "_heater_session", None)
+        return (
+            not self._stopping and session is not None and not session.blocked
+            and self._heater_target() == guid and session.mqtt is not None
+            and session.mqtt.connected
+            and self.entry.options.get(CONF_HEATER_MANUAL) is True
+        )
+
+    def heater_panel_armed(self, guid: str) -> bool:
+        grant = self._heater_approval
+        return grant is not None and grant.valid(guid, (self.data or {}).get(guid, {}))
+
+    def confirm_heater_panel(self, guid: str, user_id: str) -> None:
+        if not self.heater_panel_ready(guid):
+            raise ControlError("请在 ROBAM ROKI 常规设置中启用热水器手动控制并等待连接")
+        loop = asyncio.get_running_loop()
+        if self._heater_session.lock.locked() or loop.time() < self._heater_session.next_write:
+            raise ControlError("设备忙，请在上次操作 10 秒后重试")
+        snapshot = (self.data or {}).get(guid, {})
+        Request("turn_off" if snapshot.get("heater_state") == "standby" else "turn_on").check(snapshot)
+        self._clear_heater_approval(notify=False)
+        expires = loop.time() + 30
+        self._heater_approval = PanelApproval(guid, user_id, panel_state(snapshot), expires)
+        self._heater_timer = loop.call_at(expires, self._clear_heater_approval)
+        self.async_update_listeners()
+
+    async def async_panel_action(self, guid: str, user_id: str, request: Request) -> None:
+        grant = self._heater_approval
+        if (
+            not self.heater_panel_ready(guid) or grant is None
+            or grant.user_id != user_id or not self.heater_panel_armed(guid)
+        ):
+            raise ControlError("请由同一管理员先在现场确认无人用水，30 秒内限一次操作")
+        # Consume before any network await, including a rejected or timed out request.
+        self._clear_heater_approval()
+        request.check((self.data or {}).get(guid, {}))
+        await self.async_heater_action(
+            guid, request, execute=True, confirmed=True, approval=grant,
+        )
+
     def _report_heater(self, guid: str, snapshot: dict[str, Any]) -> None:
         if self._stopping:
             return
+        if self._heater_approval is not None and not self._heater_approval.valid(guid, snapshot):
+            self._clear_heater_approval(notify=False)
         self._record_heater_fault(guid, snapshot)
         if snapshot.get("fault_code"):
             self._disable_heater_control()
         self.async_set_updated_data({guid: snapshot})
 
     async def async_heater_action(
-        self, guid: str, request: heater_mqtt.Request, *, execute: bool, confirmed: bool,
+        self, guid: str, request: Request, *, execute: bool, confirmed: bool,
+        approval: PanelApproval | None = None,
     ) -> dict[str, Any]:
         session = getattr(self, "_heater_session", None)
         if self._stopping or session is None or self._heater_target() != guid:
             raise heater_mqtt.ControlError("请先启用单台 HT520 的 TLS 定时查询")
+        if execute:
+            self._clear_heater_approval()
 
         def enabled() -> bool:
             return (
@@ -1200,6 +1259,7 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
             return await session.run(
                 self.client, guid, request, execute=execute, confirmed=confirmed,
                 enabled=enabled, report=lambda state: self._report_heater(guid, state),
+                approval=approval,
             )
         finally:
             if session.blocked:
@@ -1231,6 +1291,7 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
 
     async def async_stop_push(self) -> None:
         self._stopping = True
+        self._clear_heater_approval(notify=False)
         # Drop the pending auto-off timers.  A reload (options change, entry
         # update) builds a fresh coordinator, and an orphaned callback would
         # otherwise fire against a client that is already gone.

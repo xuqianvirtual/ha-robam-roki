@@ -19,6 +19,7 @@ import sys
 import types
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -88,6 +89,8 @@ def _install_ha_stubs() -> None:
         pass
 
     select_mod.SelectEntity = SelectEntity
+    _component_module("switch").SwitchEntity = type("SwitchEntity", (), {})
+    _component_module("button").ButtonEntity = type("ButtonEntity", (), {})
 
 
 def _load(name: str, relative: str) -> types.ModuleType:
@@ -166,6 +169,8 @@ fan = _load("fan", "fan.py")
 light = _load("light", "light.py")
 number = _load("number", "number.py")
 select = _load("select", "select.py")
+heater_switch = _load("switch", "switch.py")
+heater_button = _load("button", "button.py")
 
 PLATFORMS = {
     "fan": fan,
@@ -408,6 +413,81 @@ def test_setup_sends_no_commands() -> None:
 
 
 # -- the select's 关档 entry needs the power capability ---------------------
+
+
+HT = {"guid": "HT520012345678901", "dc": "RRSQ", "dt": "HT520", "deviceSource": 0}
+
+
+def test_ht_panel_registration_and_state_gating():
+    c = _FakeCoordinator([HT])
+    c.heater_panel_ready = Mock(return_value=True)
+    c.heater_panel_armed = Mock(return_value=False)
+    platforms = [heater_button, heater_switch, number, select]
+    entities = []
+    for platform in platforms:
+        (entity,) = _setup(platform, c)
+        entities.append(entity)
+    assert len({entity._attr_unique_id for entity in entities}) == 4
+    assert not c.calls
+    confirm, power, temp, mode = entities
+    state = c.data[HT["guid"]]
+    state.update(heater_read="mqtt_ok", heater_online=True, fault_code=0, heater_state="off",
+                 heater_recirculation="off", heater_boost_enabled=False, water_heating=False,
+                 heater_work_mode_code=1, target_water_temperature=42)
+    assert confirm.available and not power.available and not temp.available and not mode.available
+    c.heater_panel_armed.return_value = True
+    assert power.available and not power.is_on and not mode.available and not temp.available
+    state["heater_state"] = "standby"
+    assert all(e.available for e in entities)
+    assert power.is_on and mode.current_option == "kitchen" and temp.native_value == 42
+    state["heater_work_mode_code"] = 0
+    assert mode.available and mode.current_option == "smart"
+    assert not temp.available and temp.native_value is None
+    for field, value in (("heater_state", "heating"), ("fault_code", 7),
+                         ("heater_boost_enabled", True), ("heater_recirculation", "immediate"),
+                         ("heater_flow_signal", "nonzero")):
+        old = state.get(field)
+        state[field] = value
+        assert not any(e.available for e in (power, temp, mode))
+        state[field] = old
+    c.heater_panel_ready.return_value = False
+    assert not any(e.available for e in entities)
+    for platform in platforms:
+        assert not _setup(platform, _FakeCoordinator([HT, GENERIC]))
+        assert not _setup(platform, _FakeCoordinator([{**HT, "deviceSource": 1}]))
+
+
+def test_ht_panel_forwards_explicit_requests_only():
+    c = _FakeCoordinator([HT])
+    c.confirm_heater_panel = Mock()
+    c.async_panel_action = AsyncMock()
+    admin = types.SimpleNamespace(is_active=True, is_admin=True, system_generated=False)
+    entities = [_setup(p, c)[0] for p in (heater_button, heater_switch, number, select)]
+    for e in entities:
+        e.hass = types.SimpleNamespace(auth=types.SimpleNamespace(async_get_user=AsyncMock(return_value=admin)))
+        e._context = types.SimpleNamespace(user_id="one", parent_id=None)
+    confirm, power, temp, mode = entities
+    asyncio.run(confirm.async_press())
+    c.confirm_heater_panel.assert_called_once_with(HT["guid"], "one")
+    c.async_panel_action.assert_not_called()
+    asyncio.run(power.async_turn_on())
+    asyncio.run(power.async_turn_off())
+    asyncio.run(temp.async_set_native_value(40.0))
+    asyncio.run(mode.async_select_option("smart"))
+    assert [call.args[2].operation for call in c.async_panel_action.await_args_list] == [
+        "turn_on", "turn_off", "set_temperature", "set_mode",
+    ]
+    assert c.async_panel_action.await_args_list[2].args[2].temperature == 40
+    assert c.async_panel_action.await_args_list[3].args[2].mode == "smart"
+    with pytest.raises(number.HomeAssistantError):
+        asyncio.run(temp.async_set_native_value(40.5))
+    with pytest.raises(select.HomeAssistantError):
+        asyncio.run(mode.async_select_option("bathtub"))
+    admin.is_admin = False
+    panel = sys.modules[PACKAGE + ".heater_panel"]
+    with pytest.raises(panel.HomeAssistantError):
+        asyncio.run(power.async_turn_on())
+    assert c.async_panel_action.await_count == 4
 
 
 def test_hood_select_offers_off_with_its_real_driver() -> None:

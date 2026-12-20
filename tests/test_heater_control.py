@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from custom_components.robam_roki import heater_mqtt as ht
-from custom_components.robam_roki.heater_control import ControlError, Request, owner_id
+from custom_components.robam_roki.heater_control import ControlError, PanelApproval, Request, owner_id, panel_state
 from custom_components.robam_roki.mqtt import topic_for
 
 APP = "RKDRD000000000000"
@@ -57,10 +57,10 @@ def rig(monkeypatch):
         timeout=asyncio.timeout, timeout_at=asyncio.timeout_at, wait_for=asyncio.wait_for,
     ))
 
-    async def call(request, *frames, execute=True, confirmed=True, enabled=True):
+    async def call(request, *frames, execute=True, confirmed=True, enabled=True, approval=None):
         replies.extend(frames)
         return await session.run(api, GUID, request, execute=execute, confirmed=confirmed,
-                                 enabled=lambda: enabled, report=states.append)
+                                 enabled=lambda: enabled, report=states.append, approval=approval)
 
     return SimpleNamespace(call=call, states=states, server=server, api=api,
                            session=session, writes=writes)
@@ -108,6 +108,25 @@ async def test_unsafe_temperature_rejected(rig, before):
     with pytest.raises(ControlError):
         await rig.call(Request("set_temperature", 40), before)
     assert not rig.writes
+
+
+@pytest.mark.parametrize("change", ["expiry", "different_device", "temperature", "mode", "unchanged"])
+async def test_panel_rechecks_fresh_data_before_writing(rig, change):
+    state = ht.decode(GUID, frame())
+    state["samples"] = 45
+    state["outlet_water_temperature"] = 22
+    expires = asyncio.get_running_loop().time() + (-1 if change == "expiry" else 30)
+    approval = PanelApproval("other" if change == "different_device" else GUID,
+                             "admin", panel_state(state), expires)
+    before = frame(temperature=42 if change == "temperature" else 41,
+                   mode=0 if change == "mode" else 1)
+    if change == "unchanged":
+        assert (await rig.call(Request("turn_off"), before, frame(state=0), approval=approval))["sent"]
+        assert len(rig.writes) == 1
+    else:
+        with pytest.raises(ControlError):
+            await rig.call(Request("turn_off"), before, approval=approval)
+        assert not rig.writes
 
 
 async def test_mode_never_wakes_heater(rig):
