@@ -1,14 +1,36 @@
 """HT520(A) supports observation only, even with custom control profiles."""
 
-from homeassistant.components.binary_sensor import BinarySensorDeviceClass
+from typing import Any
+
 from homeassistant.components.sensor import SensorDeviceClass, SensorStateClass
 from homeassistant.const import EntityCategory, UnitOfTemperature
 
+from ..heater import fault_history
 from .base import BinarySensorSpec, RokiDeviceDriver, SensorSpec
+
+_MODES = {0: "smart", 1: "kitchen", 2: "infant", 3: "senior", 4: "bathtub"}
+_FAULTS = {0: "zero", 7: "return_water"}
+
+
+def _label(mapping: dict[int, str], code: Any) -> str | None:
+    if type(code) is not int or not 0 <= code < 255:
+        return None
+    return mapping.get(code, "unmapped")
 
 
 class HeaterDriver(RokiDeviceDriver):
     category_name = "Water heater"
+
+    def _faults(self) -> list[dict[str, Any]]:
+        return fault_history(self.coordinator.entry.data, self.device_id)
+
+    def _last_fault(self, _: dict[str, Any]) -> str | None:
+        events = self._faults()
+        return _label(_FAULTS, events[0]["code"]) if events else "no_history"
+
+    def _fault_attrs(self, _: dict[str, Any]) -> dict[str, Any]:
+        events = self._faults()
+        return {**events[0], "history": events} if events else {}
 
     def _build_sensors(self) -> list[SensorSpec]:
         return [
@@ -27,6 +49,13 @@ class HeaterDriver(RokiDeviceDriver):
                 translation_key="heater_state",
                 device_class=SensorDeviceClass.ENUM,
                 options=("off", "standby", "heating"),
+            ),
+            SensorSpec(
+                key="heater_work_mode",
+                translation_key="heater_work_mode",
+                device_class=SensorDeviceClass.ENUM,
+                options=(*_MODES.values(), "unmapped"),
+                value_fn=lambda data: _label(_MODES, data.get("heater_work_mode_code")),
             ),
             SensorSpec(
                 key="heater_work_mode_code",
@@ -49,6 +78,22 @@ class HeaterDriver(RokiDeviceDriver):
                     for k in ("flow_raw", "amount_raw", "duration_raw")
                     if k in data
                 },
+                entity_category=EntityCategory.DIAGNOSTIC,
+            ),
+            SensorSpec(
+                key="heater_fault",
+                translation_key="heater_fault",
+                device_class=SensorDeviceClass.ENUM,
+                options=(*_FAULTS.values(), "unmapped"),
+                value_fn=lambda data: _label(_FAULTS, data.get("fault_code")),
+            ),
+            SensorSpec(
+                key="heater_last_fault",
+                translation_key="heater_last_fault",
+                device_class=SensorDeviceClass.ENUM,
+                options=("no_history", "return_water", "unmapped"),
+                value_fn=self._last_fault,
+                attrs_fn=self._fault_attrs,
                 entity_category=EntityCategory.DIAGNOSTIC,
             ),
             SensorSpec(
@@ -77,7 +122,6 @@ class HeaterDriver(RokiDeviceDriver):
             BinarySensorSpec(
                 key="water_heating",
                 translation_key="water_heating",
-                device_class=BinarySensorDeviceClass.HEAT,
             ),
             BinarySensorSpec(
                 key="heater_boost_enabled",

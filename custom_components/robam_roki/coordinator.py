@@ -58,7 +58,7 @@ from .const import (
 )
 from . import heater_mqtt, learn
 from .coordinator_learn import LearnMixin
-from .heater import is_ht520, read_heaters
+from .heater import FAULT_HISTORY, fault_history, is_ht520, next_fault_history, read_heaters
 from .mqtt import (
     CMD_FAN_LEVEL,
     CMD_FAN_LIGHT,
@@ -1157,12 +1157,23 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
 
     # -- push updates (SSE for IoT devices, MQTT for legacy ones) ---------
 
+    def _record_heater_fault(self, guid: str, snapshot: dict[str, Any]) -> None:
+        data = self.entry.data
+        events = fault_history(data, guid)
+        updated = next_fault_history(events, snapshot)
+        if updated != events:
+            histories = {**data.get(FAULT_HISTORY, {}), guid: updated}
+            self.hass.config_entries.async_update_entry(
+                self.entry, data={**data, FAULT_HISTORY: histories}
+            )
+
     def async_start_push(self) -> None:
         if not self.enable_sse:
             return
         if guid := self._heater_target():
             if self._mqtt_task is None:
                 def report(snapshot: dict[str, Any]) -> None:
+                    self._record_heater_fault(guid, snapshot)
                     # Replace all fields, including on timeout or disconnection.
                     self.async_set_updated_data({guid: snapshot})
 

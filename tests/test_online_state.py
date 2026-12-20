@@ -518,8 +518,8 @@ def test_ht_mqtt_tlv():
         assert ht.decode(HT_ID, HT_FRAME[:i] + bytes([val]) + HT_FRAME[i+1:]) is None
 
 
-def _ht_frame(*extra, state=1):
-    pairs = [(1, state), (4, 34), (5, 37), *extra]
+def _ht_frame(*extra, state=1, target=37):
+    pairs = [(1, state), (4, 34), (5, target), *extra]
     return HT_ID.encode() + bytes([191, len(pairs)]) + b"".join(
         bytes([key, 1, value]) for key, value in pairs
     )
@@ -559,7 +559,79 @@ def test_ht_signals_do_not_grant_control_or_imply_user_presence():
     assert ht.decode(HT_ID, _ht_frame() + bytes([1])) is None
 
 
+def test_ht_status_replay_without_writes():
+    # Synthetic status replies only. Temperature changes need not change mode.
+    for state, label, target, mode in (
+        (0, "off", 38, 0), (1, "standby", 38, 0), (1, "standby", 39, 1),
+        (2, "heating", 39, 1), (1, "standby", 38, 1), (0, "off", 38, 0),
+    ):
+        snapshot = ht.decode(HT_ID, _ht_frame((3, mode), state=state, target=target))
+        assert snapshot["heater_state"] == label
+        assert snapshot["water_heating"] is (state == 2)
+        assert snapshot["heater_work_mode_code"] == mode
+        assert snapshot["target_water_temperature"] == target
+
+
+def test_ht_history_transitions_persist_and_skip_duplicate_writes(monkeypatch):
+    saved = []
+    key = coordinator_module.FAULT_HISTORY
+
+    def save(entry, *, data):
+        saved.append(data)
+        entry.data = data
+
+    def start(data):
+        instance = _poll_coordinator([HT_DEVICE], {})
+        instance.entry.options["heater_mqtt"] = True
+        instance.entry.data = data
+        instance.hass.config_entries = types.SimpleNamespace(async_update_entry=save)
+        instance.async_set_updated_data = lambda values: setattr(instance, "data", values)
+        instance.async_start_push()
+        return instance
+
+    def capture(client, guid, report):
+        nonlocal publish
+        publish = report
+        return asyncio.sleep(0)
+
+    def reply(code, at):
+        snapshot = ht.decode(HT_ID, _ht_frame((15, code)))
+        publish({**snapshot, "last_reply": at})
+
+    publish = None
+    monkeypatch.setattr(ht, "observe", capture)
+    instance = start({"existing": True})
+    reply(0, "t0")
+    assert not saved
+    reply(7, "t1")
+    reply(7, "t2")
+    publish({"heater_read": "mqtt_timeout"})
+    assert instance.data[HT_ID] == {"heater_read": "mqtt_timeout"}
+    reply(255, "t3")
+    assert len(saved) == 1
+    instance = start(saved[0])
+    reply(7, "t4")
+    reply(0, "t5")
+    reply(0, "t6")
+    assert instance.data[HT_ID]["fault_code"] == 0
+    assert len(saved) == 2
+    assert saved[0][key][HT_ID] == [{"code": 7, "reported_at": "t1"}]
+    assert saved[1][key][HT_ID] == [
+        {"code": 7, "reported_at": "t1", "next_code": 0, "changed_at": "t5"}
+    ]
+    reply(7, "t7")
+    reply(8, "t8")
+    assert saved[-1][key][HT_ID][1]["next_code"] == 8
+    for code in range(9, 21):
+        reply(code, str(code))
+    assert saved[-1]["existing"] is True
+    assert [e["code"] for e in saved[-1][key][HT_ID]] == list(range(20, 10, -1))
+
+
 @pytest.mark.parametrize("snapshot", [
+    ht.decode(HT_ID, _ht_frame((15, 7), state=1)),
+    ht.decode(HT_ID, _ht_frame((15, 7), state=0)),
+    ht.decode(HT_ID, _ht_frame((15, 0), state=0)),
     {}, {"heater_read": "mqtt_timeout"}, {"heater_read": "mqtt_disconnected"},
     {"heater_online": False}, {"heater_online": True, "fault_code": 5},
     ht.decode(HT_ID, _ht_frame((88, 1), (8, 1), state=2)),

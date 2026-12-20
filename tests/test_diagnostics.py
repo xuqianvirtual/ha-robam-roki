@@ -55,6 +55,7 @@ async def test_diagnostics_redacts_credentials():
         "app_guid": "12345678901234567",
         "user_id": 99999,
         "devices": coordinator.devices,
+        "ht520_fault_history": {"private_heater": [{"code": 7}]},
     }
     entry.options = {
         "scan_interval": 30,
@@ -67,6 +68,7 @@ async def test_diagnostics_redacts_credentials():
     entry.runtime_data.coordinator = coordinator
 
     diag = await async_get_config_entry_diagnostics(hass, entry)
+    assert "ht520_fault_history" not in diag["entry"]["data"]
 
     # Validate that sensitive data in entry.data is redacted
     assert diag["entry"]["data"]["phone"] == "**REDACTED**"

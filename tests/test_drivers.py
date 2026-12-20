@@ -7,6 +7,8 @@ tests/test_behavior_golden.py instead.
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from unittest.mock import MagicMock
 
 from homeassistant.components.sensor import SensorDeviceClass
@@ -39,7 +41,7 @@ def test_ht520_takes_priority_over_hood_controls_and_profiles():
         "heater_read", "inlet_water_temperature", "outlet_water_temperature",
         "target_water_temperature", "fault_code",
         "heater_state", "heater_work_mode_code", "heater_recirculation",
-        "heater_flow_signal",
+        "heater_flow_signal", "heater_work_mode", "heater_fault", "heater_last_fault",
     }
     assert {spec.key for spec in driver.binary_sensors()} == {
         "water_heating", "heater_boost_enabled",
@@ -49,6 +51,43 @@ def test_ht520_takes_priority_over_hood_controls_and_profiles():
     assert sensors["heater_read"].attrs_fn({"app_permission_hint": "restricted", "other": 1}) == {
         "app_permission_hint": "restricted",
     }
+
+
+def test_ht520_display_and_history_are_distinct_from_live_codes():
+    coordinator = MagicMock()
+    coordinator.entry.data = {}
+    driver = get_driver_for_device(coordinator, {"dt": "HT520", "guid": "heater"})
+    sensors = {s.key: s for s in driver.sensors()}
+    heating = next(s for s in driver.binary_sensors() if s.key == "water_heating")
+    assert heating.device_class is None
+    mode = sensors["heater_work_mode"].value_fn
+    for code, label in enumerate(("smart", "kitchen", "infant", "senior", "bathtub")):
+        assert mode({"heater_work_mode_code": code}) == label
+    assert mode({"heater_work_mode_code": 5}) == "unmapped"
+    assert mode({}) is None
+    current = sensors["heater_fault"].value_fn
+    assert current({}) is None
+    assert current({"fault_code": 255}) is None
+    assert current({"fault_code": 7}) == "return_water"
+    assert current({"fault_code": 9}) == "unmapped"
+    last = sensors["heater_last_fault"]
+    assert last.value_fn({}) == "no_history"
+    assert not last.attrs_fn({})
+    events = [{"code": 7, "reported_at": "t1", "changed_at": "t2", "next_code": 0}]
+    coordinator.entry.data = {"ht520_fault_history": {"heater": events, "other": [{"code": 9}]}}
+    for snapshot in ({"fault_code": 0}, {"heater_read": "mqtt_disconnected"}):
+        assert last.value_fn(snapshot) == "return_water"
+        assert last.attrs_fn(snapshot) == {**events[0], "history": events}
+    assert current({"fault_code": 0}) == "zero"
+    root = Path(__file__).resolve().parents[1] / "custom_components" / "robam_roki"
+    for path in ("strings.json", "translations/en.json", "translations/zh-Hans.json"):
+        entities = json.loads((root / path).read_text(encoding="utf-8"))["entity"]
+        for key in ("heater_work_mode", "heater_fault", "heater_last_fault"):
+            assert set(entities["sensor"][key]["state"]) == set(sensors[key].options)
+        states = entities["binary_sensor"]["water_heating"]["state"]
+        assert set(states) == {"on", "off"}
+        if "zh-Hans" in path:
+            assert states == {"on": "加热中", "off": "未加热"}
 
 
 def test_driver_factory_resolution():

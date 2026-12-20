@@ -8,6 +8,38 @@ from typing import Any
 
 from .api import RokiApiError, RokiAuthError, RokiClient, RokiError
 
+FAULT_HISTORY = "ht520_fault_history"
+_HISTORY_LIMIT = 10
+
+
+def fault_history(data: dict[str, Any], guid: str) -> list[dict[str, Any]]:
+    """Only return observations for the current appliance."""
+    return data.get(FAULT_HISTORY, {}).get(guid, [])
+
+
+def next_fault_history(
+    events: list[dict[str, Any]], snapshot: dict[str, Any]
+) -> list[dict[str, Any]]:
+    """Keep transitions, newest first. Silence does not end a fault."""
+    code = snapshot.get("fault_code")
+    at = snapshot.get("last_reply")
+    if (
+        snapshot.get("heater_read") != "mqtt_ok"
+        or type(code) is not int
+        or not 0 <= code < 255
+        or not at
+    ):
+        return events
+    if events and "changed_at" not in events[0]:
+        if events[0]["code"] == code:
+            return events
+        # The next observed code may be another fault. No repair is implied.
+        previous = {**events[0], "changed_at": at, "next_code": code}
+        events = [previous, *events[1:]]
+    if code == 0:
+        return events
+    return [{"code": code, "reported_at": at}, *events[:_HISTORY_LIMIT - 1]]
+
 
 def is_ht520(device: dict[str, Any]) -> bool:
     """Match the model field, never the user-supplied name or a GUID."""

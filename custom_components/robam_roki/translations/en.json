@@ -39,6 +39,50 @@
   },
   "entity": {
     "sensor": {
+      "heater_work_mode": {
+        "name": "Professional mode",
+        "state": {
+          "smart": "Smart temperature",
+          "kitchen": "Kitchen",
+          "infant": "Infant",
+          "senior": "Senior",
+          "bathtub": "Bathtub",
+          "unmapped": "Unrecognized mode"
+        }
+      },
+      "heater_fault": {
+        "name": "Current fault",
+        "state": {
+          "zero": "Current fault code is 0",
+          "return_water": "Return water fault (turn off and contact service)",
+          "unmapped": "Unrecognized fault, check the fault code"
+        }
+      },
+      "heater_last_fault": {
+        "name": "Last reported fault",
+        "state": {
+          "no_history": "No records",
+          "return_water": "Return water fault",
+          "unmapped": "Unrecognized fault"
+        },
+        "state_attributes": {
+          "code": {
+            "name": "Fault code"
+          },
+          "reported_at": {
+            "name": "First observed"
+          },
+          "changed_at": {
+            "name": "Code change observed"
+          },
+          "next_code": {
+            "name": "Next observed code"
+          },
+          "history": {
+            "name": "Last 10 fault records"
+          }
+        }
+      },
       "heater_state": {
         "name": "Heater state",
         "state": {
@@ -160,7 +204,11 @@
         "name": "Pressure boost enabled"
       },
       "water_heating": {
-        "name": "Heating water"
+        "name": "Heating water",
+        "state": {
+          "on": "Heating",
+          "off": "Not heating"
+        }
       },
       "clean_required": {
         "name": "Cleaning required"

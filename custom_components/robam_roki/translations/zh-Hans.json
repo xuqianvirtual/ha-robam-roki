@@ -39,6 +39,50 @@
   },
   "entity": {
     "sensor": {
+      "heater_work_mode": {
+        "name": "专业模式",
+        "state": {
+          "smart": "智感温",
+          "kitchen": "厨房",
+          "infant": "婴幼",
+          "senior": "老人",
+          "bathtub": "浴缸",
+          "unmapped": "未识别模式"
+        }
+      },
+      "heater_fault": {
+        "name": "当前故障",
+        "state": {
+          "zero": "当前故障码为 0",
+          "return_water": "回水故障（请关机并联系售后）",
+          "unmapped": "未识别故障，请查看故障代码"
+        }
+      },
+      "heater_last_fault": {
+        "name": "最近一次故障",
+        "state": {
+          "no_history": "暂无记录",
+          "return_water": "回水故障",
+          "unmapped": "未识别故障"
+        },
+        "state_attributes": {
+          "code": {
+            "name": "故障代码"
+          },
+          "reported_at": {
+            "name": "首次观测时间"
+          },
+          "changed_at": {
+            "name": "观测到代码变化的时间"
+          },
+          "next_code": {
+            "name": "变化后的代码"
+          },
+          "history": {
+            "name": "最近 10 条故障记录"
+          }
+        }
+      },
       "heater_state": {
         "name": "热水器运行状态",
         "state": {
@@ -160,7 +204,11 @@
         "name": "增压已启用"
       },
       "water_heating": {
-        "name": "正在加热"
+        "name": "水加热状态",
+        "state": {
+          "on": "加热中",
+          "off": "未加热"
+        }
       },
       "clean_required": {
         "name": "需要清洁"

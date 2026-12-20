@@ -9,6 +9,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceEntry
 
 from .coordinator import RokiCoordinator, mask_phone
+from .heater import FAULT_HISTORY
 from .redact import REDACTED, SENSITIVE_KEYS, mask_guid, redact_secrets
 
 # Kept as a public name for compatibility.  The policy itself lives in
@@ -54,6 +55,7 @@ async def async_get_config_entry_diagnostics(
     # the shared redaction policy remove the remaining credential values.  The
     # order keeps the published fields identical to the previous implementation.
     entry_data = dict(entry.data)
+    entry_data.pop(FAULT_HISTORY, None)
     if "devices" in entry_data:
         entry_data["devices"] = [
             _sanitize_device_data(d) if isinstance(d, dict) else d
