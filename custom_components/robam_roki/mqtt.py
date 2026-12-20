@@ -420,7 +420,9 @@ class RokiMqttClient:
             if multiplier > 128**3:
                 raise RokiMqttError("malformed MQTT length")
         body = await self._reader.readexactly(length) if length else b""
-        if self._ignore_retained and first[0] == 0x31:  # retained QoS 0 publish
+        # This subscription is QoS 0 only. Ignore retained, duplicate and
+        # unexpected QoS frames, which may also carry a packet identifier.
+        if self._ignore_retained and first[0] >> 4 == 3 and first[0] != 0x30:
             return 0, b""
         return first[0] >> 4, body
 

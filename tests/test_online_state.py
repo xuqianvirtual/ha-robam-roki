@@ -503,6 +503,7 @@ def test_ht_mqtt_opt_in_and_scope():
 def test_ht_mqtt_tlv():
     assert ht.decode(HT_ID, HT_FRAME) == {
         "heater_read": "mqtt_ok", "heater_online": True, "water_heating": True,
+        "heater_state": "heating",
         "outlet_water_temperature": 38, "target_water_temperature": 39,
         "inlet_water_temperature": 21, "fault_code": 0,
     }
@@ -514,6 +515,79 @@ def test_ht_mqtt_tlv():
         assert ht.decode(HT_ID, HT_FRAME[:i]) is None
     for i, val in ((17, 190), (18, 4), (20, 0), (21, 9), (24, 255), (25, 4)):
         assert ht.decode(HT_ID, HT_FRAME[:i] + bytes([val]) + HT_FRAME[i+1:]) is None
+
+
+def _ht_frame(*extra, state=1):
+    pairs = [(1, state), (4, 34), (5, 37), *extra]
+    return HT_ID.encode() + bytes([191, len(pairs)]) + b"".join(
+        bytes([key, 1, value]) for key, value in pairs
+    )
+
+
+@pytest.mark.parametrize("code,label", [(0, "off"), (1, "standby"), (2, "heating")])
+def test_ht_state_and_optional_telemetry(code, label):
+    frame = _ht_frame((3, 53), (7, 8), (8, 12), (9, 7), (10, code), (13, 0),
+                      (88, 1), state=code)
+    values = ht.decode(HT_ID, frame)
+    assert values["heater_state"] == label
+    assert values["water_heating"] == (code == 2)
+    assert values["heater_work_mode_code"] == 53
+    assert values["heater_recirculation"] == ("off", "immediate", "scheduled")[code]
+    assert values["heater_boost_enabled"] is False
+    assert values["heater_flow_signal"] == "nonzero"
+    assert (values["amount_raw"], values["flow_raw"], values["duration_raw"]) == (8, 12, 7)
+    assert values["app_permission_hint"] == "restricted"
+    assert "control_allowed" not in values
+
+
+def test_ht_signals_do_not_grant_control_or_imply_user_presence():
+    values = ht.decode(HT_ID, _ht_frame((8, 0), (13, 1), (88, 3), state=2))
+    assert values["heater_flow_signal"] == "zero"
+    assert values["water_heating"] is True
+    assert values["heater_boost_enabled"] is True
+    assert values["app_permission_hint"] == "unverified"
+    assert "control_allowed" not in values and "water_in_use" not in values
+    base = ht.decode(HT_ID, _ht_frame())
+    absent = _ht_frame((3, 255), (8, 255), (10, 99), (13, 2), (17, 200), (88, 255))
+    assert ht.decode(HT_ID, absent) == base
+    malformed = _ht_frame((8, 1))[:-2] + bytes([2, 1, 0])
+    assert ht.decode(HT_ID, malformed) == base
+    assert ht.decode(HT_ID, _ht_frame((10, 0), (10, 1))) is None
+    assert ht.decode(HT_ID, _ht_frame((88, 1), (88, 3))) is None
+    assert ht.decode(HT_ID, _ht_frame(state=3)) is None
+    assert ht.decode(HT_ID, _ht_frame() + bytes([1])) is None
+
+
+@pytest.mark.parametrize("snapshot", [
+    {}, {"heater_read": "mqtt_timeout"}, {"heater_read": "mqtt_disconnected"},
+    {"heater_online": False}, {"heater_online": True, "fault_code": 5},
+    ht.decode(HT_ID, _ht_frame((88, 1), (8, 1), state=2)),
+    ht.decode(HT_ID, _ht_frame((88, 3), (8, 0), (15, 0), state=1)),
+])
+def test_ht_write_paths_stay_closed_even_with_controls_enabled(snapshot):
+    duplicate = {**MQTT_DEVICE, "guid": HT_ID}
+    instance = _poll_coordinator([HT_DEVICE, duplicate], {HT_ID: snapshot})
+    instance.entry.options.update(allow_unverified_controls=True, heater_mqtt=True)
+    instance._mqtt = _RecordingMqtt()
+    assert not instance.mqtt_device_ids
+    assert instance._heater_target() is None
+    with pytest.raises(api.RokiApiError, match="read-only"):
+        coordinator_module._DeviceTransport(instance, HT_ID)
+    with pytest.raises(api.RokiApiError, match="read-only"):
+        instance.learn_start(HT_ID)
+    for capability in ("power", "temperature", "work_mode", "boost", "recirculation", "raw"):
+        with pytest.raises(api.RokiApiError, match="read-only"):
+            asyncio.run(instance.async_execute(HT_ID, capability))
+    for call in (
+        instance._async_mqtt_command(HT_ID, 0),
+        instance._async_execute_command(HT_ID, "power"),
+        instance.async_set_timing(HT_ID, 0),
+        instance._async_write_level(HT_ID, 1),
+    ):
+        with pytest.raises(api.RokiApiError, match="read-only"):
+            asyncio.run(call)
+    asyncio.run(instance._async_mqtt_poll(instance._mqtt))
+    assert instance._mqtt.published == []
 
 
 def test_ht_mqtt_only_queries_and_expires(monkeypatch):
@@ -544,7 +618,9 @@ def test_ht_mqtt_only_queries_and_expires(monkeypatch):
             assert self.on_message is None
             stopped.append(True)
 
-    monkeypatch.setattr(ht, "RokiMqttClient", Broker)
+    monkeypatch.setattr(ht.RokiMqttClient, "async_start", Broker.async_start)
+    monkeypatch.setattr(ht.RokiMqttClient, "async_publish", Broker.async_publish)
+    monkeypatch.setattr(ht.RokiMqttClient, "async_stop", Broker.async_stop)
     monkeypatch.setattr(ht, "INTERVAL", 0.02)
     monkeypatch.setattr(ht, "TIMEOUT", 0.01)
 
@@ -570,6 +646,131 @@ def test_ht_mqtt_only_queries_and_expires(monkeypatch):
     assert stopped == [True]
 
 
+def test_ht_invalid_route_is_rejected_before_connect():
+    app = _RecordingMqtt.app_guid
+    for source, dest in ((app, app), (app, "#" * 17), ("bad", HT_ID), (app, "水" * 17)):
+        with pytest.raises(ValueError, match="Invalid status route"):
+            ht._StatusClient(source, dest)
+    asyncio.run(ht.observe(None, "invalid", pytest.fail))
+
+
+@pytest.mark.parametrize("failure", ["before_send", "during_send", "transport_error"])
+def test_ht_lost_session_never_publishes_a_cached_reading(monkeypatch, failure):
+    sent = []
+
+    class Client:
+        app_guid_is_local = False
+
+        async def async_get_app_guid(self):
+            return _RecordingMqtt.app_guid
+
+    async def start(self):
+        self._connected.set()
+
+    async def publish(self, topic, body):
+        sent.append(body)
+        if failure == "transport_error":
+            raise OSError("offline")
+        self.on_message(self.inbox, HT_FRAME)
+        self._connected.clear()
+
+    async def run():
+        queue = asyncio.Queue()
+        task = asyncio.create_task(ht.observe(Client(), HT_ID, queue.put_nowait))
+        try:
+            assert await asyncio.wait_for(queue.get(), 2) == {"heater_read": "mqtt_disconnected"}
+            assert queue.empty()
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    if failure == "before_send":
+        # Socket drops between entering the poll loop and publishing.
+        connected = iter([True, False])
+        monkeypatch.setattr(ht._StatusClient, "connected", property(lambda _: next(connected)))
+    monkeypatch.setattr(ht.RokiMqttClient, "async_start", start)
+    monkeypatch.setattr(ht.RokiMqttClient, "async_publish", publish)
+    asyncio.run(run())
+    expected = _RecordingMqtt.app_guid.encode() + bytes([190, 0])
+    assert sent == ([] if failure == "before_send" else [expected])
+
+
+def test_ht_loopback_wire_allows_only_one_status_request_per_poll(monkeypatch):
+    """A local fake broker. Never connect to the vendor or use a real account."""
+    app = _RecordingMqtt.app_guid
+    monkeypatch.setattr(mqtt, "mqtt_credentials", lambda _: ("test", "fake", "unused"))
+    writes = []
+    subscriptions = []
+    closed = asyncio.Event()
+
+    def mqtt_string(value):
+        return len(value).to_bytes(2, "big") + value.encode("ascii")
+
+    async def broker(reader, writer):
+        try:
+            while True:
+                header = (await reader.readexactly(1))[0]
+                size, shift = 0, 0
+                while True:
+                    byte = (await reader.readexactly(1))[0]
+                    size += (byte & 127) << shift
+                    if byte < 128:
+                        break
+                    shift += 7
+                body = await reader.readexactly(size)
+                if header == 0x10:
+                    writer.write(b"\x20\x02\x00\x00")
+                elif header == 0x82:
+                    subscriptions.append(body[2:])
+                    writer.write(b"\x90\x03" + body[:2] + b"\x00")
+                elif header >> 4 == 3:
+                    writes.append((header, body))
+                    if len(writes) == 1:
+                        inbox = mqtt_string(mqtt.topic_for(app))
+                        for flag, frame in (
+                            (0x31, _ht_frame(state=0)),
+                            (0x30, HT_FRAME[:-1]),
+                            (0x30, _ht_frame((10, 2), (8, 12), state=2)),
+                        ):
+                            writer.write(bytes([flag, len(inbox + frame)]) + inbox + frame)
+                await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            writer.close()
+            closed.set()
+
+    async def run():
+        server = await asyncio.start_server(broker, "127.0.0.1", 0)
+        async with server:
+            client = ht._StatusClient(app, HT_ID)
+            client.host, client.port = server.sockets[0].getsockname()[:2]
+            assert client.host == "127.0.0.1"
+            try:
+                await client.async_start()
+                await client.async_wait_connected(3)
+                with pytest.raises(ht.RokiMqttError, match="read-only"):
+                    await client.async_publish(mqtt.topic_for(HT_ID), b"invalid")
+                reading = await ht._query(client)
+                assert reading["heater_state"] == "heating"
+                assert reading["heater_recirculation"] == "scheduled"
+                assert reading["flow_raw"] == 12
+                monkeypatch.setattr(ht, "TIMEOUT", 0.15)
+                assert await ht._query(client) is None
+                assert client.on_message is None
+            finally:
+                await client.async_stop()
+            await asyncio.wait_for(closed.wait(), 3)
+        with pytest.raises(ht.RokiMqttError, match="disconnected"):
+            await client.request_status()
+
+    asyncio.run(run())
+    assert subscriptions == [mqtt_string(mqtt.topic_for(app)) + b"\x00"]
+    expected = mqtt_string(mqtt.topic_for(HT_ID)) + app.encode("ascii") + bytes([190, 0])
+    assert writes == [(0x30, expected)] * 2
+
+
 def test_ht_mqtt_disconnect_and_retained(monkeypatch):
     class Client:
         app_guid_is_local = False
@@ -581,8 +782,9 @@ def test_ht_mqtt_disconnect_and_retained(monkeypatch):
         async def async_start(self):
             self._connected.set()
             self._reader = asyncio.StreamReader()
-            self._reader.feed_data(bytes([0x31, len(HT_FRAME)]) + HT_FRAME)
-            assert await self._read_packet() == (0, b"")
+            for flag in (0x31, 0x32, 0x38):
+                self._reader.feed_data(bytes([flag, len(HT_FRAME)]) + HT_FRAME)
+                assert await self._read_packet() == (0, b"")
 
         async def async_publish(self, topic, payload):
             self.on_message(mqtt.topic_for(self.app_guid), HT_FRAME)
@@ -599,7 +801,8 @@ def test_ht_mqtt_disconnect_and_retained(monkeypatch):
             with pytest.raises(asyncio.CancelledError):
                 await task
 
-    monkeypatch.setattr(ht, "RokiMqttClient", Broker)
+    monkeypatch.setattr(ht.RokiMqttClient, "async_start", Broker.async_start)
+    monkeypatch.setattr(ht.RokiMqttClient, "async_publish", Broker.async_publish)
     asyncio.run(run())
 
 

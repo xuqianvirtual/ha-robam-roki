@@ -39,6 +39,32 @@
   },
   "entity": {
     "sensor": {
+      "heater_state": {
+        "name": "热水器运行状态",
+        "state": {
+          "off": "关机",
+          "standby": "待机",
+          "heating": "加热中"
+        }
+      },
+      "heater_work_mode_code": {
+        "name": "工作模式代码"
+      },
+      "heater_recirculation": {
+        "name": "零冷水模式",
+        "state": {
+          "off": "关闭",
+          "immediate": "即热",
+          "scheduled": "预约"
+        }
+      },
+      "heater_flow_signal": {
+        "name": "水流信号",
+        "state": {
+          "zero": "零值",
+          "nonzero": "非零"
+        }
+      },
       "heater_read": {
         "name": "热水器属性读取状态"
       },
@@ -130,6 +156,9 @@
       }
     },
     "binary_sensor": {
+      "heater_boost_enabled": {
+        "name": "增压已启用"
+      },
       "water_heating": {
         "name": "正在加热"
       },

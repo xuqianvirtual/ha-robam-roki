@@ -112,7 +112,10 @@ class _DeviceIndex:
         }
         # A heater must never receive the hood status command (130), even
         # when its cloud entry is tagged as MQTT or has no deviceSource.
-        self.heater_ids = frozenset(g for g, d in self.by_id.items() if is_ht520(d))
+        # A duplicate record with another category cannot remove the guard.
+        heaters = {str(d["guid"]): d for d in devices if is_ht520(d)}
+        self.heater_ids = frozenset(heaters)
+        self.by_id.update(heaters)
         # IoT/SSE devices (deviceSource == 1) use the REST write API.
         self.rest_ids: frozenset[str] = frozenset(
             guid
@@ -135,6 +138,8 @@ class _DeviceTransport:
     """
 
     def __init__(self, coordinator: RokiCoordinator, device_id: str) -> None:
+        if device_id in coordinator._index().heater_ids:
+            raise RokiApiError("HT520 is read-only")
         self._coordinator = coordinator
         self._device_id = device_id
 
@@ -843,6 +848,8 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
         self, device_id: str, capability: str, **kwargs: Any
     ) -> None:
         """Send the command frames only; callers own the state policy."""
+        if device_id in self._index().heater_ids:
+            raise RokiApiError("HT520 is read-only")
         # devices imports this module, so the factory is imported lazily.
         from .devices import get_driver_for_device
 
@@ -1122,6 +1129,8 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
         on: bool | None = None,
         minutes: int | None = None,
     ) -> None:
+        if device_id in self._index().heater_ids:
+            raise RokiApiError("HT520 is read-only")
         mqtt = self._mqtt
         if mqtt is None:
             raise RokiApiError(

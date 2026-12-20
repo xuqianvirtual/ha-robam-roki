@@ -15,6 +15,10 @@ from .mqtt import GUID_LENGTH, RokiMqttClient, RokiMqttError, topic_for
 INTERVAL = 30
 TIMEOUT = 10
 Snapshot = dict[str, Any]
+_STATES = {0: "off", 1: "standby", 2: "heating"}
+_RECIRCULATION = {0: "off", 1: "immediate", 2: "scheduled"}
+_REQUIRED = {1, 4, 5}
+_OPTIONAL = {3, 7, 8, 9, 10, 13, 15, 17, 88}
 
 
 def valid_id(value: Any) -> bool:
@@ -38,6 +42,7 @@ def decode(guid: str, payload: bytes) -> Snapshot | None:
     if not body:
         return None
     fields: dict[int, int] = {}
+    seen: set[int] = set()
     offset = 1
     for _ in range(body[0]):
         if offset + 2 > len(body):
@@ -46,18 +51,23 @@ def decode(guid: str, payload: bytes) -> Snapshot | None:
         offset += 2
         if offset + size > len(body):
             return None
-        if key in (1, 4, 5, 15, 17):
-            if size != 1 or key in fields:
+        if key in _REQUIRED or key in _OPTIONAL:
+            if key in seen or (key in _REQUIRED and size != 1):
                 return None
-            fields[key] = body[offset]
+            seen.add(key)
+            # Optional fields vary with firmware. Never truncate a multi-byte
+            # value, carry it forward or substitute zero for a missing field.
+            if size == 1 and body[offset] != 255:
+                fields[key] = body[offset]
         offset += size
-    if offset != len(body) or fields.get(1) not in (0, 1, 2):
+    if offset != len(body) or fields.get(1) not in _STATES:
         return None
     if fields.get(4, 255) > 100 or fields.get(5, 255) > 100:
         return None
     snapshot: Snapshot = {
         "heater_read": "mqtt_ok",
         "heater_online": True,
+        "heater_state": _STATES[fields[1]],
         "water_heating": fields[1] == 2,
         "outlet_water_temperature": fields[4],
         "target_water_temperature": fields[5],
@@ -66,7 +76,47 @@ def decode(guid: str, payload: bytes) -> Snapshot | None:
         snapshot["inlet_water_temperature"] = fields[17]
     if 15 in fields:
         snapshot["fault_code"] = fields[15]
+    if 3 in fields:
+        snapshot["heater_work_mode_code"] = fields[3]
+    if fields.get(10) in _RECIRCULATION:
+        snapshot["heater_recirculation"] = _RECIRCULATION[fields[10]]
+    if fields.get(13) in (0, 1):
+        snapshot["heater_boost_enabled"] = bool(fields[13])
+    if 8 in fields:
+        # A flow indication cannot distinguish a tap from recirculation.
+        snapshot["heater_flow_signal"] = "nonzero" if fields[8] else "zero"
+        snapshot["flow_raw"] = fields[8]
+        for key, name in ((7, "amount_raw"), (9, "duration_raw")):
+            if key in fields:
+                snapshot[name] = fields[key]
+    if 88 in fields:
+        # Device telemetry is not proof of this HA user's authority.
+        snapshot["app_permission_hint"] = (
+            "restricted" if fields[88] < 2 else "unverified"
+        )
     return snapshot
+
+
+class _StatusClient(RokiMqttClient):
+    """A dedicated session bound to one heater and one immutable read operation."""
+
+    def __init__(self, app: str, guid: str) -> None:
+        if not valid_id(app) or not valid_id(guid) or app == guid:
+            raise ValueError("Invalid status route")
+        super().__init__(app, ignore_retained=True)
+        self.guid = guid
+        self.inbox = topic_for(app)
+        self.add_topics({self.inbox})
+
+    async def async_publish(self, topic: str, payload: bytes, timeout: float = 10.0) -> None:
+        raise RokiMqttError("HT520 is read-only")
+
+    async def request_status(self) -> None:
+        if not self.connected:
+            raise RokiMqttError("MQTT disconnected")
+        await super().async_publish(
+            topic_for(self.guid), self.app_guid.encode("ascii") + bytes((190, 0))
+        )
 
 
 async def observe(
@@ -86,10 +136,7 @@ async def observe(
             if client.app_guid_is_local or not valid_id(app) or app == guid:
                 report({"heater_read": "mqtt_no_cloud_id"})
                 return
-            inbox = topic_for(app)
-            packet = app.encode("ascii") + bytes((190, 0))
-            mqtt = RokiMqttClient(app, ignore_retained=True)
-            mqtt.add_topics({inbox})
+            mqtt = _StatusClient(app, guid)
             await mqtt.async_start()
             await mqtt.async_wait_connected(20)
             while mqtt.connected:
@@ -101,7 +148,9 @@ async def observe(
                 if not mqtt.connected:
                     break
                 next_poll = clock() + INTERVAL
-                snapshot = await _query(mqtt, guid, inbox, packet)
+                snapshot = await _query(mqtt)
+                if not mqtt.connected:
+                    break
                 if snapshot is None:
                     report({"heater_read": "mqtt_timeout"})
                 else:
@@ -120,21 +169,21 @@ async def observe(
         await asyncio.sleep(INTERVAL)
 
 
-async def _query(
-    mqtt: RokiMqttClient, guid: str, inbox: str, packet: bytes
-) -> Snapshot | None:
-    reply: asyncio.Future[Snapshot] = asyncio.get_running_loop().create_future()
+async def _query(mqtt: _StatusClient) -> Snapshot | None:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + TIMEOUT
+    reply: asyncio.Future[Snapshot] = loop.create_future()
 
     def receive(topic: str, payload: bytes) -> None:
-        if topic == inbox and not reply.done():
-            result = decode(guid, payload)
+        if topic == mqtt.inbox and mqtt.connected and not reply.done() and loop.time() < deadline:
+            result = decode(mqtt.guid, payload)
             if result is not None:
                 reply.set_result(result)
 
     mqtt.on_message = receive
     try:
-        async with asyncio.timeout(TIMEOUT):
-            await mqtt.async_publish(topic_for(guid), packet)
+        async with asyncio.timeout_at(deadline):
+            await mqtt.request_status()
             return await reply
     except TimeoutError:
         return None

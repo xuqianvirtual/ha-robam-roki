@@ -39,6 +39,32 @@
   },
   "entity": {
     "sensor": {
+      "heater_state": {
+        "name": "Heater state",
+        "state": {
+          "off": "Off",
+          "standby": "Standby",
+          "heating": "Heating"
+        }
+      },
+      "heater_work_mode_code": {
+        "name": "Work mode code"
+      },
+      "heater_recirculation": {
+        "name": "Recirculation mode",
+        "state": {
+          "off": "Off",
+          "immediate": "Immediate",
+          "scheduled": "Scheduled"
+        }
+      },
+      "heater_flow_signal": {
+        "name": "Water flow signal",
+        "state": {
+          "zero": "Zero",
+          "nonzero": "Nonzero"
+        }
+      },
       "heater_read": {
         "name": "Heater property read status"
       },
@@ -130,6 +156,9 @@
       }
     },
     "binary_sensor": {
+      "heater_boost_enabled": {
+        "name": "Pressure boost enabled"
+      },
       "water_heating": {
         "name": "Heating water"
       },

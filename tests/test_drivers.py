@@ -38,8 +38,17 @@ def test_ht520_takes_priority_over_hood_controls_and_profiles():
     assert {spec.key for spec in driver.sensors()} == {
         "heater_read", "inlet_water_temperature", "outlet_water_temperature",
         "target_water_temperature", "fault_code",
+        "heater_state", "heater_work_mode_code", "heater_recirculation",
+        "heater_flow_signal",
     }
-    assert [spec.key for spec in driver.binary_sensors()] == ["water_heating"]
+    assert {spec.key for spec in driver.binary_sensors()} == {
+        "water_heating", "heater_boost_enabled",
+    }
+    sensors = {spec.key: spec for spec in driver.sensors()}
+    assert sensors["heater_flow_signal"].attrs_fn({"flow_raw": 0, "other": 2}) == {"flow_raw": 0}
+    assert sensors["heater_read"].attrs_fn({"app_permission_hint": "restricted", "other": 1}) == {
+        "app_permission_hint": "restricted",
+    }
 
 
 def test_driver_factory_resolution():
