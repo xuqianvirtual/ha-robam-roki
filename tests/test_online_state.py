@@ -474,6 +474,102 @@ def _poll_coordinator(
     return instance
 
 
+HEATER = {"guid": "heater", "dt": "RHT520A", "isConnected": True}
+
+
+class _HeaterClient(_PollClient):
+    def __init__(self, row, result):
+        super().__init__()
+        self.rows = [row]
+        self.result = result
+
+    async def async_get_devices(self):
+        if isinstance(self.rows, Exception):
+            raise self.rows
+        return self.rows
+
+    async def async_get_properties(self, guid):
+        self.polls.append(guid)
+        if guid == REST_GUID:
+            return {"level": 2}
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+
+
+def _heater_refresh(instance):
+    instance._heater_due = 0
+    instance.data = asyncio.run(instance._async_update_data())
+    return instance.data["heater"]
+
+
+@pytest.mark.parametrize("source", [0, 1, None])
+def test_ht520_fallback_is_read_only_even_in_mixed_accounts(source):
+    heater = dict(HEATER, deviceSource=source, dc="RYYJ")
+    instance = _poll_coordinator([heater, REST_DEVICE, MQTT_DEVICE], {MQTT_GUID: {"level": 1}})
+    instance.client = _HeaterClient(heater, api.RokiApiError("sensitive", rc=1007))
+    assert _heater_refresh(instance) == {"heater_online": True, "heater_read": "rc_1007"}
+    assert instance.online_state("heater") is True
+    assert instance.data[REST_GUID] == {"level": 2}
+    assert instance.mqtt_device_ids == [MQTT_GUID]
+    assert instance._index().rest_ids == {REST_GUID}
+    assert instance.client.polls == [REST_GUID, "heater"]
+    asyncio.run(instance._async_update_data())
+    assert instance.client.polls.count("heater") == 1
+    instance._handle_sse_event({"deviceId": "heater", "data": {"level": 9}})
+    assert "level" not in instance.data["heater"]
+    instance._mqtt = _RecordingMqtt()
+    with pytest.raises(api.RokiApiError, match="read-only"):
+        asyncio.run(instance.async_set_power("heater", True))
+    with pytest.raises(api.RokiApiError, match="read-only"):
+        asyncio.run(instance.async_set_timing("heater", 10, level=1))
+    with pytest.raises(api.RokiApiError, match="read-only"):
+        instance.learn_start("heater")
+    assert not instance._mqtt.published
+    asyncio.run(instance._async_mqtt_poll(instance._mqtt))
+    assert len(instance._mqtt.published) == 1  # The hood only.
+
+
+def test_ht520_unknown_offline_removed_and_recovered():
+    instance = _poll_coordinator([HEATER], {})
+    client = instance.client = _HeaterClient(
+        dict(HEATER, isConnected="?", inletWaterTemp=15), api.RokiApiError("private", status=502)
+    )
+    assert _heater_refresh(instance) == {
+        "heater_online": None, "heater_read": "http_502", "inlet_water_temperature": 15
+    }
+    assert instance.online_state("heater") is None
+    client.rows = [dict(HEATER, isConnected="0")]
+    assert _heater_refresh(instance) == {"heater_online": False, "heater_read": "offline"}
+    assert instance.online_state("heater") is False
+    client.rows = []
+    assert _heater_refresh(instance) == {"heater_read": "not_listed"}
+    assert client.polls == ["heater"]
+    client.rows = [HEATER]
+    client.result = {"outletWaterTemp": "38.5", "setWaterTemp": 40, "isHeating": "false",
+                     "inletWaterTemp": 65535, "token": "sensitive", "level": 3}
+    assert _heater_refresh(instance) == {
+        "heater_online": True, "heater_read": "ok", "outlet_water_temperature": 38.5,
+        "target_water_temperature": 40, "water_heating": False,
+    }
+    client.result = {"outletWaterTemp": "NaN", "isHeating": 2, "temp": 99}
+    assert _heater_refresh(instance) == {"heater_online": True, "heater_read": "unmapped"}
+    client.result = {}
+    assert _heater_refresh(instance) == {"heater_online": True, "heater_read": "empty"}
+    client.rows = api.RokiApiError("sensitive", status=503)
+    assert _heater_refresh(instance) == {"heater_read": "list_http_503"}
+    assert instance.online_state("heater") is None
+
+
+@pytest.mark.parametrize("stage", ["rows", "result"])
+def test_ht520_does_not_hide_auth_failure(stage):
+    instance = _poll_coordinator([HEATER], {})
+    instance.client = _HeaterClient(HEATER, {})
+    setattr(instance.client, stage, api.RokiAuthError("expired"))
+    with pytest.raises(coordinator_module.ConfigEntryAuthFailed):
+        _heater_refresh(instance)
+
+
 def test_a_pushed_hood_is_not_polled_over_rest():
     # The REST endpoint only answers with the cloud's cache for MQTT hoods;
     # asking on every interval overwrote each fresh frame with a stale one.

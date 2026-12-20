@@ -39,6 +39,18 @@
   },
   "entity": {
     "sensor": {
+      "heater_read": {
+        "name": "Heater property read status"
+      },
+      "outlet_water_temperature": {
+        "name": "Outlet water temperature"
+      },
+      "inlet_water_temperature": {
+        "name": "Inlet water temperature"
+      },
+      "target_water_temperature": {
+        "name": "Target water temperature"
+      },
       "fault_code": {
         "name": "Fault code"
       },
@@ -118,6 +130,9 @@
       }
     },
     "binary_sensor": {
+      "water_heating": {
+        "name": "Heating water"
+      },
       "clean_required": {
         "name": "Cleaning required"
       },

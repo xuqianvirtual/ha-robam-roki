@@ -5,10 +5,12 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from ..heater import is_ht520
 from ..profiles import Profile, match_profile
 from ..redact import mask_guid
 from .base import BinarySensorSpec, RokiDeviceDriver, SensorSpec
 from .generic import GenericDriver
+from .heater import HeaterDriver
 from .hood import HoodDriver
 from .profile import ProfileDriver
 from .thermal import (
@@ -174,6 +176,10 @@ def get_driver_for_device(coordinator: Any, device: dict[str, Any]) -> RokiDevic
     the reported properties are never cached: that answer can change as soon
     as the appliance reports a temperature.
     """
+    # A generic YAML profile must never turn this heater into a controllable
+    # appliance, even if the account reports a misleading category.
+    if is_ht520(device):
+        return HeaterDriver(coordinator, device)
     cache = _driver_cache(coordinator)
     key = _cache_key(device)
     profiles = getattr(coordinator, "profiles", None)

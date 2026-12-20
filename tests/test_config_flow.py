@@ -214,6 +214,25 @@ def _run(coroutine):
     return asyncio.run(coroutine)
 
 
+@pytest.mark.parametrize("model", ["HT520A", "RHT520", "jsq31-ht520a", "RJSQHT520A"])
+def test_ht520_discovery_needs_only_the_bound_model(model):
+    calls = []
+
+    class Client:
+        async def async_get_properties(self, guid):
+            calls.append(guid)
+            return {"level": 1} if guid == DEVICE["guid"] else {}
+
+    heater = {"dt": model, "guid": "heater", "dc": "unknown", "private": "omit"}
+    lookalike = {"dt": "HT5200", "name": "HT520A", "guid": "different"}
+    devices = _run(config_flow.RobamRokiConfigFlow._detect_devices(
+        Client(), [DEVICE, heater, lookalike]
+    ))
+    assert calls == [DEVICE["guid"], "different"]
+    assert {d["guid"] for d in devices} == {"heater", DEVICE["guid"]}
+    assert all("private" not in d for d in devices)
+
+
 def _device_schema(devices: list[dict[str, Any]]):
     """Run the flow's device step and return ``(marker, validator)``.
 

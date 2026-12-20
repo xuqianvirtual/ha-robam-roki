@@ -14,6 +14,7 @@ import time
 from typing import Any
 
 from .api import RokiApiError
+from .heater import is_ht520
 from .const import LEARN_DEFAULT_SECONDS, LEARN_MAX_SECONDS
 from . import learn
 
@@ -34,6 +35,8 @@ class LearnMixin:
         self, device_id: str, duration: int = LEARN_DEFAULT_SECONDS
     ) -> dict[str, Any]:
         """Start passively recording the frames the official App sends."""
+        if is_ht520(self.device_info_for(device_id)):
+            raise RokiApiError("HT520 is read-only")
         if self.learn_active():
             raise RokiApiError(
                 "learning already running for another device"

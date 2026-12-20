@@ -62,6 +62,7 @@ class BinarySensorDeviceClass(StrEnum):
     BATTERY = "battery"
     CONNECTIVITY = "connectivity"
     DOOR = "door"
+    HEAT = "heat"
     MOISTURE = "moisture"
     MOVING = "moving"
     OCCUPANCY = "occupancy"

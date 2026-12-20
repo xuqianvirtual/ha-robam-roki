@@ -18,6 +18,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.selector import DeviceSelector, DeviceSelectorConfig
 
 from .api import RokiApiError, RokiAuthError, RokiClient, RokiError, hash_password
+from .heater import is_ht520
 from .const import (
     CONF_ACCESS_TOKEN,
     CONF_ALLOW_UNVERIFIED_CONTROLS,
@@ -262,7 +263,7 @@ class RobamRokiConfigFlow(ConfigFlow, domain=DOMAIN):
     async def _detect_devices(
         client: RokiClient, devices: list[dict[str, Any]]
     ) -> list[dict[str, Any]]:
-        """Query each device and keep the ones that expose readable properties.
+        """Keep devices with readable properties and list-backed HT520 heaters.
 
         The old gate required ``level``, which only range hoods report, so an
         account that owns nothing but an oven aborted the flow with
@@ -272,7 +273,21 @@ class RobamRokiConfigFlow(ConfigFlow, domain=DOMAIN):
         and devices without ``dc`` keep the old behaviour (accepted only when
         they look like a hood).
         """
-        supported: list[dict[str, Any]] = []
+        # HT520(A) can appear in the authenticated device list while the
+        # property endpoint rejects it. Probe it only after user selection.
+        supported = [
+            {
+                "guid": str(d["guid"]),
+                "name": d.get("name") or d.get("dt"),
+                "dt": d.get("dt"),
+                "dc": d.get("dc"),
+                "deviceSource": d.get("deviceSource"),
+                "isConnected": d.get("isConnected"),
+            }
+            for d in devices
+            if d.get("guid") and is_ht520(d)
+        ]
+        devices = [d for d in devices if not is_ht520(d)]
         # One request per device; asking them one after another made the first
         # setup take up to half a minute per unreachable appliance.
         results = await asyncio.gather(

@@ -57,6 +57,7 @@ from .const import (
 )
 from . import learn
 from .coordinator_learn import LearnMixin
+from .heater import is_ht520, read_heaters
 from .mqtt import (
     CMD_FAN_LEVEL,
     CMD_FAN_LIGHT,
@@ -100,7 +101,7 @@ class _DeviceIndex:
     the answers belong in an index built once.
     """
 
-    __slots__ = ("devices", "ids", "by_id", "rest_ids", "mqtt_ids")
+    __slots__ = ("devices", "ids", "by_id", "rest_ids", "mqtt_ids", "heater_ids")
 
     def __init__(self, devices: list[dict[str, Any]]) -> None:
         self.devices = devices
@@ -108,14 +109,19 @@ class _DeviceIndex:
         self.by_id: dict[str, dict[str, Any]] = {
             str(device["guid"]): device for device in devices
         }
+        # A heater must never receive the hood status command (130), even
+        # when its cloud entry is tagged as MQTT or has no deviceSource.
+        self.heater_ids = frozenset(g for g, d in self.by_id.items() if is_ht520(d))
         # IoT/SSE devices (deviceSource == 1) use the REST write API.
         self.rest_ids: frozenset[str] = frozenset(
             guid
             for guid in self.ids
-            if str(self.by_id[guid].get("deviceSource")) == "1"
+            if guid not in self.heater_ids
+            and str(self.by_id[guid].get("deviceSource")) == "1"
         )
         self.mqtt_ids: tuple[str, ...] = tuple(
-            guid for guid in self.ids if guid not in self.rest_ids
+            guid for guid in self.ids
+            if guid not in self.rest_ids and guid not in self.heater_ids
         )
 
 
@@ -344,6 +350,8 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
         * REST/SSE devices get a real answer from the cloud's online-state
           endpoint.
         """
+        if device_id in self._index().heater_ids:
+            return (self.data or {}).get(device_id, {}).get("heater_online")
         if self.is_rest_device(device_id):
             code = self._cloud_online.get(device_id)
             if code is None:
@@ -396,6 +404,8 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
 
     def online_details(self, device_id: str) -> dict[str, Any]:
         """Diagnostics explaining how :meth:`online_state` was decided."""
+        if device_id in self._index().heater_ids:
+            return {"source": "device_list.isConnected"}
         if self.is_rest_device(device_id):
             return {
                 "通道": "rest",
@@ -450,7 +460,7 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
             # raising here would mark a hood that is pushing fine unavailable.
             # Refresh only the polled devices instead, and keep the coordinator
             # successful so the push-driven ones stay as they are.
-            if not self.mqtt_device_ids:
+            if not self.mqtt_device_ids and not self._index().heater_ids:
                 raise UpdateFailed(
                     f"Could not reach the ROKI cloud: {other_errors[0]}"
                 )
@@ -461,6 +471,14 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
             for guid in targets:
                 data.pop(guid, None)
 
+        heaters = self._index().heater_ids
+        if heaters and time.monotonic() >= getattr(self, "_heater_due", 0):
+            try:
+                data.update(await read_heaters(self.client, heaters))
+            except RokiAuthError as err:
+                raise ConfigEntryAuthFailed("ROKI session expired") from err
+            # Limit the extra cloud calls, even during manual refreshes.
+            self._heater_due = time.monotonic() + DEFAULT_SCAN_INTERVAL
         self._persist_session()
         self._schedule_online_refresh()
         self._apply_poll_interval(data)
@@ -610,6 +628,8 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
         They are polled once to seed the entities before the first frame lands,
         and continuously when push is switched off and the poll is all we have.
         """
+        if guid in self._index().heater_ids:
+            return False
         if self.is_rest_device(guid):
             return True
         return not self.enable_sse or not known.get(guid)
@@ -791,6 +811,8 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
         cancels the countdown, and a gear change while a countdown runs
         schedules the single re-assert the real-device run needed.
         """
+        if device_id in self._index().heater_ids:
+            raise RokiApiError("HT520 is read-only")
         if capability == "timing":
             await self.async_set_timing(
                 device_id,
@@ -883,6 +905,8 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
         level back from coordinator data right after a change can return the
         previous gear and silently drag the fan back to it.
         """
+        if device_id in self._index().heater_ids:
+            raise RokiApiError("HT520 is read-only")
         minutes = max(0, min(MAX_COUNTDOWN_MINUTES, int(minutes)))
         if self.is_rest_device(device_id):
             # The app calls set_air_fresh on IoT devices, which looks like a
@@ -1206,7 +1230,7 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
         if not device_id or not isinstance(properties, dict):
             return
         guid = str(device_id)
-        if guid not in self._index().by_id:
+        if guid not in self._index().by_id or guid in self._index().heater_ids:
             return
         self.async_apply(guid, properties)
 
@@ -1280,7 +1304,7 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
         if decoded is None:
             return
         device_id, command, properties = decoded
-        if device_id not in self._index().by_id:
+        if device_id not in self._index().by_id or device_id in self._index().heater_ids:
             return
         properties = self._coerce_short_frame_timing(device_id, properties)
         self._last_seen[device_id] = time.time()

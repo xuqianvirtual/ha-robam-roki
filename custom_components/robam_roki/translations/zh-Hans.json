@@ -39,6 +39,18 @@
   },
   "entity": {
     "sensor": {
+      "heater_read": {
+        "name": "热水器属性读取状态"
+      },
+      "outlet_water_temperature": {
+        "name": "出水温度"
+      },
+      "inlet_water_temperature": {
+        "name": "进水温度"
+      },
+      "target_water_temperature": {
+        "name": "设定水温"
+      },
       "fault_code": {
         "name": "故障代码"
       },
@@ -118,6 +130,9 @@
       }
     },
     "binary_sensor": {
+      "water_heating": {
+        "name": "正在加热"
+      },
       "clean_required": {
         "name": "需要清洁"
       },

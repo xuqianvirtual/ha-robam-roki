@@ -28,6 +28,20 @@ from custom_components.robam_roki.devices.thermal import (
 )
 
 
+def test_ht520_takes_priority_over_hood_controls_and_profiles():
+    coordinator = MagicMock()
+    driver = get_driver_for_device(
+        coordinator, {"dc": "RYYJ", "dt": "RHT520A", "guid": "heater"}
+    )
+    assert not driver.commands()
+    assert not driver.available_capabilities(allow_unverified=True)
+    assert {spec.key for spec in driver.sensors()} == {
+        "heater_read", "inlet_water_temperature", "outlet_water_temperature",
+        "target_water_temperature",
+    }
+    assert [spec.key for spec in driver.binary_sensors()] == ["water_heating"]
+
+
 def test_driver_factory_resolution():
     coordinator = MagicMock()
 

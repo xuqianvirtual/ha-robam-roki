@@ -4,10 +4,9 @@
   "categories": ["appliances_cleaning", "water.water_treatment"],
   "codeowners": ["@shinnaluo"],
   "config_flow": true,
-  "documentation": "https://github.com/shinnaluo/ha-robam-roki",
+  "documentation": "https://github.com/xuqianvirtual/ha-robam-roki/tree/feat/ht520a-readonly",
   "integration_type": "hub",
   "iot_class": "cloud_push",
-  "issue_tracker": "https://github.com/shinnaluo/ha-robam-roki/issues",
   "loggers": ["custom_components.robam_roki"],
-  "version": "0.9.1"
+  "version": "0.9.2"
 }
