@@ -377,6 +377,7 @@ OPTION_FIELDS = [
     "max_level",
     "scan_interval",
     "enable_sse",
+    "heater_mqtt",
     "countdown_auto_off",
     "allow_unverified_controls",
 ]

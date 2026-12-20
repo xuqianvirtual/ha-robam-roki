@@ -38,6 +38,7 @@ from .const import (
     CONF_ALLOW_UNVERIFIED_CONTROLS,
     CONF_APP_GUID,
     CONF_COUNTDOWN_AUTO_OFF,
+    CONF_HEATER_MQTT,
     CONF_TOKEN_EXPIRES_AT,
     CONF_TOKEN_TYPE,
     COUNTDOWN_COMMAND_GRACE_SECONDS,
@@ -55,7 +56,7 @@ from .const import (
     MQTT_POLL_SECONDS,
     OFFLINE_AFTER_POLLS,
 )
-from . import learn
+from . import heater_mqtt, learn
 from .coordinator_learn import LearnMixin
 from .heater import is_ht520, read_heaters
 from .mqtt import (
@@ -405,6 +406,8 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
     def online_details(self, device_id: str) -> dict[str, Any]:
         """Diagnostics explaining how :meth:`online_state` was decided."""
         if device_id in self._index().heater_ids:
+            if self._heater_target() == device_id:
+                return {"source": "mqtt_191"}
             return {"source": "device_list.isConnected"}
         if self.is_rest_device(device_id):
             return {
@@ -425,8 +428,18 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
 
     # -- polling ----------------------------------------------------------
 
+    def _heater_target(self) -> str | None:
+        if not self._index().heater_ids or not self.enable_sse:
+            return None
+        options = getattr(getattr(self, "entry", None), "options", {})
+        if options.get(CONF_HEATER_MQTT) is True:
+            return heater_mqtt.target(self.devices)
+        return None
+
     async def _async_update_data(self) -> dict[str, dict[str, Any]]:
         known = dict(self.data or {})
+        if guid := self._heater_target():
+            return known or {guid: {"heater_read": "mqtt_waiting"}}
         targets = [
             guid for guid in self._index().ids if self._should_poll(guid, known)
         ]
@@ -1137,6 +1150,16 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
 
     def async_start_push(self) -> None:
         if not self.enable_sse:
+            return
+        if guid := self._heater_target():
+            if self._mqtt_task is None:
+                def report(snapshot: dict[str, Any]) -> None:
+                    # Replace all fields, including on timeout or disconnection.
+                    self.async_set_updated_data({guid: snapshot})
+
+                self._mqtt_task = self.hass.async_create_background_task(
+                    heater_mqtt.observe(self.client, guid, report), f"{DOMAIN} HT520"
+                )
             return
         if self._index().rest_ids and self._sse_task is None:
             self._sse_task = self.hass.async_create_background_task(

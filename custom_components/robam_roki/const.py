@@ -25,6 +25,7 @@ CONF_MAX_LEVEL = "max_level"
 CONF_LEVELS = "levels"
 CONF_SCAN_INTERVAL = "scan_interval"
 CONF_ENABLE_SSE = "enable_sse"
+CONF_HEATER_MQTT = "heater_mqtt"
 
 DEFAULT_MAX_LEVEL = 3
 #: One REST request per device per interval, so the default is deliberately

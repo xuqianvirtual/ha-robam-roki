@@ -476,6 +476,132 @@ def _poll_coordinator(
 
 HEATER = {"guid": "heater", "dt": "RHT520A", "isConnected": True}
 
+ht = coordinator_module.heater_mqtt
+HT_ID = "HT520012345678901"
+HT_DEVICE = {"dc": "RRSQ", "dt": "HT520", "deviceSource": 0, "guid": HT_ID}
+HT_FRAME = HT_ID.encode() + bytes([
+    191, 6, 1, 1, 2, 4, 1, 38, 5, 1, 39, 30, 2, 2, 4, 17, 1, 21, 15, 1, 0,
+])
+
+
+def test_ht_mqtt_opt_in_and_scope():
+    instance = _poll_coordinator([HT_DEVICE], {})
+    instance.async_start_push()
+    assert not instance.hass.background
+    instance.entry.options["heater_mqtt"] = True
+    assert asyncio.run(instance._async_update_data()) == {HT_ID: {"heater_read": "mqtt_waiting"}}
+    instance.async_start_push()
+    instance.async_start_push()
+    assert instance.hass.background == ["robam_roki HT520"]
+    instance.enable_sse = False
+    assert instance._heater_target() is None
+    assert ht.target([HT_DEVICE, REST_DEVICE]) is None
+    for change in ({"dc": "other"}, {"deviceSource": 1}, {"guid": "+" * 17}):
+        assert ht.target([{**HT_DEVICE, **change}]) is None
+
+
+def test_ht_mqtt_tlv():
+    assert ht.decode(HT_ID, HT_FRAME) == {
+        "heater_read": "mqtt_ok", "heater_online": True, "water_heating": True,
+        "outlet_water_temperature": 38, "target_water_temperature": 39,
+        "inlet_water_temperature": 21, "fault_code": 0,
+    }
+    off = HT_ID.encode() + bytes([191, 3, 1, 1, 1, 4, 1, 36, 5, 1, 39])
+    assert ht.decode(HT_ID, off)["water_heating"] is False
+    assert "fault_code" not in ht.decode(HT_ID, off)
+    assert ht.decode(MQTT_GUID, HT_FRAME) is None
+    for i in range(len(HT_FRAME)):
+        assert ht.decode(HT_ID, HT_FRAME[:i]) is None
+    for i, val in ((17, 190), (18, 4), (20, 0), (21, 9), (24, 255), (25, 4)):
+        assert ht.decode(HT_ID, HT_FRAME[:i] + bytes([val]) + HT_FRAME[i+1:]) is None
+
+
+def test_ht_mqtt_only_queries_and_expires(monkeypatch):
+    app = _RecordingMqtt.app_guid
+    sent = []
+    stopped = []
+
+    class Client:
+        app_guid_is_local = False
+
+        async def async_get_app_guid(self):
+            return app
+
+    class Broker(mqtt.RokiMqttClient):
+        async def async_start(self):
+            assert self._ignore_retained
+            assert self._topics == {mqtt.topic_for(app)}
+            self._connected.set()
+
+        async def async_publish(self, topic, payload):
+            sent.append((topic, payload))
+            self.on_message(topic, HT_FRAME)
+            self.on_message(mqtt.topic_for(app), HT_FRAME[:-1])
+            if len(sent) < 3:
+                self.on_message(mqtt.topic_for(app), HT_FRAME)
+
+        async def async_stop(self):
+            assert self.on_message is None
+            stopped.append(True)
+
+    monkeypatch.setattr(ht, "RokiMqttClient", Broker)
+    monkeypatch.setattr(ht, "INTERVAL", 0.02)
+    monkeypatch.setattr(ht, "TIMEOUT", 0.01)
+
+    async def run():
+        queue = asyncio.Queue()
+        task = asyncio.create_task(ht.observe(Client(), HT_ID, queue.put_nowait))
+        try:
+            for n in (1, 2):
+                result = await asyncio.wait_for(queue.get(), 2)
+                assert result["samples"] == n and result["last_reply"]
+            assert await asyncio.wait_for(queue.get(), 2) == {"heater_read": "mqtt_timeout"}
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        client = Client()
+        client.app_guid_is_local = True
+        await ht.observe(client, HT_ID, queue.put_nowait)
+        assert queue.get_nowait() == {"heater_read": "mqtt_no_cloud_id"}
+
+    asyncio.run(run())
+    assert sent == [(mqtt.topic_for(HT_ID), app.encode() + bytes([190, 0]))] * 3
+    assert stopped == [True]
+
+
+def test_ht_mqtt_disconnect_and_retained(monkeypatch):
+    class Client:
+        app_guid_is_local = False
+
+        async def async_get_app_guid(self):
+            return _RecordingMqtt.app_guid
+
+    class Broker(mqtt.RokiMqttClient):
+        async def async_start(self):
+            self._connected.set()
+            self._reader = asyncio.StreamReader()
+            self._reader.feed_data(bytes([0x31, len(HT_FRAME)]) + HT_FRAME)
+            assert await self._read_packet() == (0, b"")
+
+        async def async_publish(self, topic, payload):
+            self.on_message(mqtt.topic_for(self.app_guid), HT_FRAME)
+            self.disconnected.set()
+
+    async def run():
+        queue = asyncio.Queue()
+        task = asyncio.create_task(ht.observe(Client(), HT_ID, queue.put_nowait))
+        try:
+            assert (await asyncio.wait_for(queue.get(), 2))["heater_online"]
+            assert await asyncio.wait_for(queue.get(), 2) == {"heater_read": "mqtt_disconnected"}
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    monkeypatch.setattr(ht, "RokiMqttClient", Broker)
+    asyncio.run(run())
+
 
 class _HeaterClient(_PollClient):
     def __init__(self, row, result):

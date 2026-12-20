@@ -37,7 +37,7 @@ def test_ht520_takes_priority_over_hood_controls_and_profiles():
     assert not driver.available_capabilities(allow_unverified=True)
     assert {spec.key for spec in driver.sensors()} == {
         "heater_read", "inlet_water_temperature", "outlet_water_temperature",
-        "target_water_temperature",
+        "target_water_temperature", "fault_code",
     }
     assert [spec.key for spec in driver.binary_sensors()] == ["water_heating"]
 

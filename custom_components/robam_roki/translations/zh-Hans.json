@@ -284,6 +284,7 @@
           "max_level": "未知型号的档位数量（2-6）",
           "scan_interval": "轮询间隔（秒）",
           "enable_sse": "启用实时推送（SSE/MQTT）",
+          "heater_mqtt": "单台 HT520(A) 每 30 秒只读查询（需启用实时推送，云端 MQTT 明文传输鉴权信息与读数）",
           "countdown_auto_off": "倒计时结束后自动关机（设备本身只会蜂鸣提醒）",
           "allow_unverified_controls": "允许未验证的控制（实验性）"
         }

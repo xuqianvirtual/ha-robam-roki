@@ -243,15 +243,18 @@ class RokiMqttClient:
         host: str = MQTT_HOST,
         port: int = MQTT_PORT,
         on_message: Callable[[str, bytes], None] | None = None,
+        ignore_retained: bool = False,
     ) -> None:
         self.app_guid = app_guid
         self.host = host
         self.port = port
         self.on_message = on_message
+        self._ignore_retained = ignore_retained
 
         self._topics: set[str] = set()
         self._task: asyncio.Task[None] | None = None
         self._connected = asyncio.Event()
+        self.disconnected = asyncio.Event()
         self._closing = False
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
@@ -318,6 +321,7 @@ class RokiMqttClient:
             try:
                 await self._async_connect_once()
                 backoff = 2.0
+                self.disconnected.clear()
                 self._connected.set()
                 _LOGGER.debug("ROKI MQTT connected to %s:%s", self.host, self.port)
                 self._ping_task = asyncio.create_task(self._async_ping())
@@ -328,6 +332,7 @@ class RokiMqttClient:
                 _LOGGER.debug("ROKI MQTT connection problem: %s", err)
             finally:
                 self._connected.clear()
+                self.disconnected.set()
                 if self._ping_task is not None:
                     self._ping_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
@@ -415,6 +420,8 @@ class RokiMqttClient:
             if multiplier > 128**3:
                 raise RokiMqttError("malformed MQTT length")
         body = await self._reader.readexactly(length) if length else b""
+        if self._ignore_retained and first[0] == 0x31:  # retained QoS 0 publish
+            return 0, b""
         return first[0] >> 4, body
 
     def _dispatch_publish(self, body: bytes) -> None:

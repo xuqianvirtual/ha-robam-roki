@@ -15,6 +15,14 @@ class HeaterDriver(RokiDeviceDriver):
             SensorSpec(
                 key="heater_read",
                 translation_key="heater_read",
+                attrs_fn=lambda data: {
+                    k: data[k] for k in ("samples", "last_reply") if k in data
+                },
+                entity_category=EntityCategory.DIAGNOSTIC,
+            ),
+            SensorSpec(
+                key="fault_code",
+                translation_key="fault_code",
                 entity_category=EntityCategory.DIAGNOSTIC,
             ),
             *(
