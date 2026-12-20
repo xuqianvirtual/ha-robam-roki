@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import ssl
 import time
 
 import pytest
@@ -38,6 +39,13 @@ def test_only_one_ht520():
 
 
 class Writer:
+    def get_extra_info(self, name):
+        assert name == "ssl_object"
+        return self
+
+    def version(self):
+        return "TLSv1.3"
+
     def __init__(self):
         self.packets = []
         self.closed = False
@@ -65,7 +73,11 @@ async def test_subscription_and_close(monkeypatch, caplog, grant):
     writer = Writer()
     topic = topic_for(GUID, broadcast=True)
 
-    async def connect(*args):
+    async def connect(host, port, **options):
+        assert host == options["server_hostname"] == "mqtt.myroki.com"
+        assert port == 8883
+        assert options["ssl"].verify_mode == ssl.CERT_REQUIRED
+        assert options["ssl"].check_hostname
         stream = asyncio.StreamReader()
         stream.feed_data(bytes((32, 2, 0, 0, 144, 3, 0, 1, grant)))
         stream.feed_data(message(topic, GUID))
@@ -96,7 +108,7 @@ async def test_interrupted_and_invalid_identifier(monkeypatch, caplog):
     writer = Writer()
     connected = asyncio.Event()
 
-    async def connect(*args):
+    async def connect(*args, **kwargs):
         connected.set()
         return asyncio.StreamReader(), writer
 

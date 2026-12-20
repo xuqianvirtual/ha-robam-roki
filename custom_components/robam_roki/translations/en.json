@@ -313,7 +313,7 @@
           "max_level": "Level count for unknown models (2-6)",
           "scan_interval": "Polling interval (seconds)",
           "enable_sse": "Enable real-time push (SSE/MQTT)",
-          "heater_mqtt": "Poll one HT520(A) every 30s (requires push, cloud MQTT sends credentials and readings without encryption)",
+          "heater_mqtt": "Poll one HT520(A) every 30s (requires push, cloud MQTT over TLS on port 8883 only)",
           "countdown_auto_off": "Turn the hood off when the countdown ends (the appliance itself only beeps)",
           "allow_unverified_controls": "Allow unverified controls (experimental)"
         }

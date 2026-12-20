@@ -17,6 +17,7 @@ import contextlib
 import hashlib
 import hmac
 import logging
+import ssl
 import struct
 import time
 from collections.abc import Callable
@@ -28,6 +29,7 @@ _LOGGER = logging.getLogger(__name__)
 # for every installation, not user credentials, containing no account data.
 MQTT_HOST = "mqtt.myroki.com"
 MQTT_PORT = 1883
+HEATER_TLS_PORT = 8883
 MQTT_KEEPALIVE = 30
 MQTT_SIGN_KEY = "Kp0lxmm1"  # ApiSecurityExample.hmacSha256 key in MqttBus
 MQTT_DEVICE_TYPE = "RKDRD"
@@ -344,11 +346,12 @@ class RokiMqttClient:
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, 60.0)
 
+    async def _open_connection(self) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        return await asyncio.open_connection(self.host, self.port)
+
     async def _async_connect_once(self) -> None:
+        self._reader, self._writer = await asyncio.wait_for(self._open_connection(), 10)
         client_id, username, password = mqtt_credentials(self.app_guid)
-        self._reader, self._writer = await asyncio.wait_for(
-            asyncio.open_connection(self.host, self.port), 10
-        )
         variable = _mqtt_string("MQTT") + bytes([4, 0xC2]) + struct.pack(
             ">H", MQTT_KEEPALIVE
         )
@@ -451,3 +454,28 @@ class RokiMqttClient:
                 await writer.wait_closed()
             except Exception as err:  # noqa: BLE001
                 _LOGGER.debug("Closing the MQTT socket failed: %s", err)
+
+
+class HeaterMqttClient(RokiMqttClient):
+    """HT520(A) traffic must use verified TLS on every connection attempt."""
+
+    def __init__(self, app_guid: str, *, ignore_retained: bool = False) -> None:
+        super().__init__(app_guid, port=HEATER_TLS_PORT, ignore_retained=ignore_retained)
+        self.tls_version: str | None = None
+
+    async def _open_connection(self) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        self.tls_version = None
+        # Reading system trust roots can block the Home Assistant event loop.
+        context = await asyncio.to_thread(ssl.create_default_context)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        if not context.check_hostname or context.verify_mode != ssl.CERT_REQUIRED:
+            raise RokiMqttError("Certificate verification required")
+        reader, writer = await asyncio.open_connection(
+            MQTT_HOST, HEATER_TLS_PORT, ssl=context, server_hostname=MQTT_HOST
+        )
+        session = writer.get_extra_info("ssl_object")
+        if session is None or not (version := session.version()):
+            writer.close()
+            raise RokiMqttError("TLS session required")
+        self.tls_version = version
+        return reader, writer

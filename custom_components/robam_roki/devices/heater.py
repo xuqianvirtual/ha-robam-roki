@@ -17,7 +17,7 @@ class HeaterDriver(RokiDeviceDriver):
                 translation_key="heater_read",
                 attrs_fn=lambda data: {
                     k: data[k]
-                    for k in ("samples", "last_reply", "app_permission_hint")
+                    for k in ("samples", "last_reply", "tls_version", "mqtt_port", "app_permission_hint")
                     if k in data
                 },
                 entity_category=EntityCategory.DIAGNOSTIC,

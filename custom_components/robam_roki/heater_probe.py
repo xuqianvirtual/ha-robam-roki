@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .mqtt import GUID_LENGTH, RokiMqttClient, RokiMqttError, topic_for
+from .mqtt import GUID_LENGTH, HeaterMqttClient, RokiMqttError, topic_for
 
 _LOGGER = logging.getLogger(__name__)
 MARKER = ".robam-ht520-broadcast-once"
@@ -47,7 +47,7 @@ def eligible(devices: list[dict[str, Any]]) -> bool:
     )
 
 
-class BroadcastProbe(RokiMqttClient):
+class BroadcastProbe(HeaterMqttClient):
     """Use the existing CONNECT/SUBSCRIBE transport once, without reconnect."""
 
     async def async_publish(self, *args: Any, **kwargs: Any) -> None:

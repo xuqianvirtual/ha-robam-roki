@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import importlib.util
+import ssl
 import sys
 import time
 import types
@@ -618,9 +619,9 @@ def test_ht_mqtt_only_queries_and_expires(monkeypatch):
             assert self.on_message is None
             stopped.append(True)
 
-    monkeypatch.setattr(ht.RokiMqttClient, "async_start", Broker.async_start)
-    monkeypatch.setattr(ht.RokiMqttClient, "async_publish", Broker.async_publish)
-    monkeypatch.setattr(ht.RokiMqttClient, "async_stop", Broker.async_stop)
+    monkeypatch.setattr(ht.HeaterMqttClient, "async_start", Broker.async_start)
+    monkeypatch.setattr(ht.HeaterMqttClient, "async_publish", Broker.async_publish)
+    monkeypatch.setattr(ht.HeaterMqttClient, "async_stop", Broker.async_stop)
     monkeypatch.setattr(ht, "INTERVAL", 0.02)
     monkeypatch.setattr(ht, "TIMEOUT", 0.01)
 
@@ -689,11 +690,68 @@ def test_ht_lost_session_never_publishes_a_cached_reading(monkeypatch, failure):
         # Socket drops between entering the poll loop and publishing.
         connected = iter([True, False])
         monkeypatch.setattr(ht._StatusClient, "connected", property(lambda _: next(connected)))
-    monkeypatch.setattr(ht.RokiMqttClient, "async_start", start)
-    monkeypatch.setattr(ht.RokiMqttClient, "async_publish", publish)
+    monkeypatch.setattr(ht.HeaterMqttClient, "async_start", start)
+    monkeypatch.setattr(ht.HeaterMqttClient, "async_publish", publish)
     asyncio.run(run())
     expected = _RecordingMqtt.app_guid.encode() + bytes([190, 0])
     assert sent == ([] if failure == "before_send" else [expected])
+
+
+@pytest.mark.parametrize("failure", ["bad_cert", "no_tls", "refused", "ok"])
+def test_ht_tls_required_before_connect_and_on_retry(monkeypatch, failure):
+    calls, writes = [], []
+
+    class Transport:
+        def get_extra_info(self, key):
+            assert key == "ssl_object"
+            return None if failure == "no_tls" else self
+
+        def version(self):
+            return "TLSv1.3"
+
+        def close(self):
+            pass
+
+        async def wait_closed(self):
+            pass
+
+        def write(self, frame):
+            writes.append(frame[0] >> 4)
+
+        async def drain(self):
+            pass
+
+    async def connect(host, port, **options):
+        calls.append(port)
+        assert host == options["server_hostname"] == "mqtt.myroki.com"
+        context = options["ssl"]
+        assert context.minimum_version >= ssl.TLSVersion.TLSv1_2
+        assert context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED
+        if failure == "bad_cert":
+            raise ssl.SSLCertVerificationError("untrusted")
+        stream = asyncio.StreamReader()
+        grant = 128 if failure == "refused" else 0
+        stream.feed_data(bytes((32, 2, 0, 0, 144, 3, 0, 1, grant)))
+        return stream, Transport()
+
+    async def run():
+        client = ht._StatusClient(_RecordingMqtt.app_guid, HT_ID)
+        for _ in range(2):
+            try:
+                if failure == "ok":
+                    await client._async_connect_once()
+                    assert client.tls_version == "TLSv1.3" and client.port == 8883
+                else:
+                    with pytest.raises((ssl.SSLCertVerificationError, ht.RokiMqttError)):
+                        await client._async_connect_once()
+            finally:
+                await client._async_close_writer()
+
+    monkeypatch.setattr(asyncio, "open_connection", connect)
+    monkeypatch.setattr(mqtt, "mqtt_credentials", lambda _: ("test", "fake", "unused"))
+    asyncio.run(run())
+    assert calls == [8883, 8883]
+    assert writes == ([] if failure in ("bad_cert", "no_tls") else [1, 8, 1, 8])
 
 
 def test_ht_loopback_wire_allows_only_one_status_request_per_poll(monkeypatch):
@@ -745,8 +803,10 @@ def test_ht_loopback_wire_allows_only_one_status_request_per_poll(monkeypatch):
         server = await asyncio.start_server(broker, "127.0.0.1", 0)
         async with server:
             client = ht._StatusClient(app, HT_ID)
-            client.host, client.port = server.sockets[0].getsockname()[:2]
-            assert client.host == "127.0.0.1"
+            host, port = server.sockets[0].getsockname()[:2]
+            assert host == "127.0.0.1"
+            # The loopback broker tests MQTT framing only. TLS has dedicated tests.
+            monkeypatch.setattr(client, "_open_connection", lambda: asyncio.open_connection(host, port))
             try:
                 await client.async_start()
                 await client.async_wait_connected(3)
@@ -801,8 +861,8 @@ def test_ht_mqtt_disconnect_and_retained(monkeypatch):
             with pytest.raises(asyncio.CancelledError):
                 await task
 
-    monkeypatch.setattr(ht.RokiMqttClient, "async_start", Broker.async_start)
-    monkeypatch.setattr(ht.RokiMqttClient, "async_publish", Broker.async_publish)
+    monkeypatch.setattr(ht.HeaterMqttClient, "async_start", Broker.async_start)
+    monkeypatch.setattr(ht.HeaterMqttClient, "async_publish", Broker.async_publish)
     asyncio.run(run())
 
 

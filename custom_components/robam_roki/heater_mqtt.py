@@ -10,7 +10,7 @@ from typing import Any
 
 from .api import RokiClient, RokiError
 from .heater_probe import eligible
-from .mqtt import GUID_LENGTH, RokiMqttClient, RokiMqttError, topic_for
+from .mqtt import GUID_LENGTH, HeaterMqttClient, RokiMqttError, topic_for
 
 INTERVAL = 30
 TIMEOUT = 10
@@ -97,7 +97,7 @@ def decode(guid: str, payload: bytes) -> Snapshot | None:
     return snapshot
 
 
-class _StatusClient(RokiMqttClient):
+class _StatusClient(HeaterMqttClient):
     """A dedicated session bound to one heater and one immutable read operation."""
 
     def __init__(self, app: str, guid: str) -> None:
@@ -107,6 +107,18 @@ class _StatusClient(RokiMqttClient):
         self.guid = guid
         self.inbox = topic_for(app)
         self.add_topics({self.inbox})
+
+    async def _async_connect_once(self) -> None:
+        await super()._async_connect_once()
+        # Only a successful grant for our single QoS 0 subscription permits
+        # a query. Discard anything queued before the grant.
+        async with asyncio.timeout(5):
+            while True:
+                kind, body = await self._read_packet()
+                if kind == 9:
+                    if body != bytes((0, 1, 0)):
+                        raise RokiMqttError("Heater subscription not granted")
+                    return
 
     async def async_publish(self, topic: str, payload: bytes, timeout: float = 10.0) -> None:
         raise RokiMqttError("HT520 is read-only")
@@ -156,6 +168,8 @@ async def observe(
                 else:
                     samples += 1
                     snapshot["samples"] = samples
+                    snapshot["tls_version"] = mqtt.tls_version
+                    snapshot["mqtt_port"] = mqtt.port
                     snapshot["last_reply"] = datetime.now(UTC).isoformat(timespec="seconds")
                     report(snapshot)
         except (OSError, EOFError, RokiError, RokiMqttError, ValueError, RuntimeError):
