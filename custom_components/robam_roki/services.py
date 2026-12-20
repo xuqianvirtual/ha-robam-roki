@@ -1,6 +1,6 @@
-"""Home Assistant service that drafts a read-only profile from cached data.
+"""Home Assistant actions for profiles and isolated manual heater control.
 
-The service only reads the coordinator cache: it never asks the cloud for new
+The profile generator only reads the coordinator cache: it never asks the cloud for new
 properties and never sends a command to an appliance.  The generated files are
 written under the Home Assistant configuration directory so the user can review
 them and reload the integration:
@@ -31,6 +31,7 @@ from .draft import (
     draft_from_properties,
 )
 from .export import build_export_markdown, export_filename
+from .heater_control import MODES, OPERATIONS, ControlError, Request
 from .profiles import SOURCE_BUILTIN, match_profile
 
 _LOGGER = logging.getLogger(__name__)
@@ -44,6 +45,7 @@ SERVICE_NAME = "draft_profile"
 LEARN_START_SERVICE = "learn_start"
 LEARN_STOP_SERVICE = "learn_stop"
 EXPORT_SERVICE = "export_profile"
+HEATER_SERVICE = "ht520_control"
 PROFILES_SUBDIR = "profiles"
 FIXTURES_SUBDIR = "fixtures"
 EXPORTS_SUBDIR = "exports"
@@ -70,6 +72,27 @@ async def async_setup_services(hass: HomeAssistant) -> None:
 
     async def _handle_export(call: ServiceCall) -> None:
         await _async_export_profile(hass, call)
+
+    async def _handle_heater(call: ServiceCall) -> Any:
+        context = getattr(call, "context", None)
+        if not getattr(context, "user_id", None) or context.parent_id is not None:
+            raise ServiceValidationError("仅允许管理员直接操作热水器")
+        user = await hass.auth.async_get_user(context.user_id)
+        if not user or not user.is_admin or not user.is_active or user.system_generated:
+            raise ServiceValidationError("需要有效的管理员账号")
+        data = call.data
+        selected = _select_device(hass, data.get("device_id"), None)
+        try:
+            request = Request(data["operation"], data.get("temperature"), data.get("mode"))
+            result = await selected.coordinator.async_heater_action(
+                selected.guid, request, execute=data.get("execute") is True,
+                confirmed=data.get("confirm_ready") is True,
+            )
+        except ControlError as error:
+            raise ServiceValidationError(str(error)) from None
+        return result if call.return_response else None
+
+    _register_service(hass, HEATER_SERVICE, _handle_heater, _heater_schema(), response=True)
 
     _register_service(
         hass, SERVICE_NAME, _handle_draft, _build_schema()
@@ -111,6 +134,21 @@ def _register_service(
         if SupportsResponse is not None:
             kwargs["supports_response"] = SupportsResponse.OPTIONAL
     hass.services.async_register(DOMAIN, name, handler, **kwargs)
+
+
+def _heater_schema() -> Any | None:
+    try:
+        import voluptuous as vol
+    except ImportError:  # offline tests
+        return None
+    return vol.Schema({
+        vol.Required("device_id"): str,
+        vol.Required("operation"): vol.In(OPERATIONS),
+        vol.Optional("temperature"): vol.In([40, 41, 42]),
+        vol.Optional("mode"): vol.In(list(MODES)),
+        vol.Optional("execute", default=False): bool,
+        vol.Optional("confirm_ready", default=False): bool,
+    })
 
 
 def _build_schema() -> Any | None:

@@ -14,6 +14,7 @@ import json
 import re
 import sys
 import types
+from unittest.mock import AsyncMock
 from pathlib import Path
 from typing import Any
 
@@ -319,11 +320,40 @@ def test_service_registers_only_once(tmp_path: Path) -> None:
     asyncio.run(services.async_setup_services(hass))
     asyncio.run(services.async_setup_services(hass))
     assert set(hass.services.registered) == {
+        (DOMAIN, "ht520_control"),
         (DOMAIN, "draft_profile"),
         (DOMAIN, "export_profile"),
         (DOMAIN, "learn_start"),
         (DOMAIN, "learn_stop"),
     }
+
+
+@pytest.mark.parametrize("kind", ["automation", "system", "disabled", "member", "anonymous", "admin"])
+async def test_ht520_admin_preview(tmp_path, kind):
+    entry = types.SimpleNamespace(identifiers={(DOMAIN, GUID)})
+    coordinator = _FakeCoordinator()
+    coordinator.async_heater_action = AsyncMock(return_value={"sent": False})
+    hass = _FakeHass(tmp_path, [coordinator], registry_entries={"dev-1": entry})
+    user = types.SimpleNamespace(is_active=kind != "disabled", is_admin=kind != "member",
+                                 system_generated=kind == "system")
+    hass.auth = types.SimpleNamespace(async_get_user=AsyncMock(return_value=user))
+    await services.async_setup_services(hass)
+    handler = hass.services.registered[(DOMAIN, "ht520_control")]["handler"]
+    context = types.SimpleNamespace(user_id=None if kind == "anonymous" else "user",
+                                    parent_id="parent" if kind == "automation" else None)
+    call = types.SimpleNamespace(context=context, return_response=True,
+                                 data={"device_id": "dev-1", "operation": "turn_on"})
+    if kind == "admin":
+        assert await handler(call) == {"sent": False}
+        assert coordinator.async_heater_action.await_args.kwargs == {"execute": False, "confirmed": False}
+        call.data.update(operation="raw")
+        with pytest.raises(ServiceValidationError):
+            await handler(call)
+        coordinator.async_heater_action.assert_awaited_once()
+    else:
+        with pytest.raises(ServiceValidationError):
+            await handler(call)
+        coordinator.async_heater_action.assert_not_awaited()
 
 
 # -- learning services ---------------------------------------------------

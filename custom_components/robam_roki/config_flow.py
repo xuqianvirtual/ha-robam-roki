@@ -28,6 +28,7 @@ from .const import (
     CONF_DEVICES,
     CONF_ENABLE_SSE,
     CONF_HEATER_MQTT,
+    CONF_HEATER_MANUAL,
     CONF_LEVELS,
     CONF_MAX_LEVEL,
     CONF_PASSWORD,
@@ -491,6 +492,10 @@ class RobamRokiOptionsFlow(OptionsFlow):
                 vol.Optional(
                     CONF_HEATER_MQTT,
                     default=options.get(CONF_HEATER_MQTT) is True,
+                ): bool,
+                vol.Optional(
+                    CONF_HEATER_MANUAL,
+                    default=options.get(CONF_HEATER_MANUAL) is True,
                 ): bool,
                 vol.Optional(
                     CONF_COUNTDOWN_AUTO_OFF,

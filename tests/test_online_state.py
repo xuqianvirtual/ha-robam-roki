@@ -501,6 +501,30 @@ def test_ht_mqtt_opt_in_and_scope():
         assert ht.target([{**HT_DEVICE, **change}]) is None
 
 
+def test_ht_manual_action_scope_and_persistent_disarm():
+    instance = _poll_coordinator([HT_DEVICE], {})
+    instance.entry.options.update(heater_mqtt=True, heater_manual=True)
+    instance.async_start_push()
+    updates = []
+
+    def save(entry, **values):
+        updates.append(values)
+        for field, value in values.items():
+            setattr(entry, field, value)
+
+    instance.hass.config_entries = types.SimpleNamespace(async_update_entry=save)
+    instance.async_set_updated_data = lambda values: setattr(instance, "data", values)
+    action = ht.Request("turn_on")
+    with pytest.raises(ht.ControlError):
+        asyncio.run(instance.async_heater_action("other", action, execute=True, confirmed=True))
+    instance._report_heater(HT_ID, {"heater_read": "mqtt_ok", "last_reply": "t1", "fault_code": 7})
+    assert not instance.entry.options["heater_manual"]
+    assert instance.entry.options["heater_mqtt"]
+    instance._report_heater(HT_ID, {"heater_read": "mqtt_ok", "last_reply": "t2", "fault_code": 0})
+    assert not instance.entry.options["heater_manual"]
+    assert sum("options" in update for update in updates) == 1
+
+
 def test_ht_mqtt_tlv():
     assert ht.decode(HT_ID, HT_FRAME) == {
         "heater_read": "mqtt_ok", "heater_online": True, "water_heating": True,
@@ -589,7 +613,7 @@ def test_ht_history_transitions_persist_and_skip_duplicate_writes(monkeypatch):
         instance.async_start_push()
         return instance
 
-    def capture(client, guid, report):
+    def capture(client, guid, report, session):
         nonlocal publish
         publish = report
         return asyncio.sleep(0)

@@ -17,6 +17,7 @@ markers as its keys with the validator as the value.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import os
@@ -364,10 +365,8 @@ def tmp_path() -> Iterator[Path]:
         yield path
     finally:
         shutil.rmtree(path, ignore_errors=True)
-        try:
+        with contextlib.suppress(OSError):
             base.rmdir()
-        except OSError:
-            pass
 
 
 DOMAIN = "robam_roki"
@@ -378,6 +377,7 @@ OPTION_FIELDS = [
     "scan_interval",
     "enable_sse",
     "heater_mqtt",
+    "heater_manual",
     "countdown_auto_off",
     "allow_unverified_controls",
 ]
@@ -748,6 +748,7 @@ def test_the_menu_options_are_translated_in_all_three_files() -> None:
     )
     assert strings == english
     options = strings["options"]
+    assert "默认关闭" in chinese["options"]["step"]["general"]["data"]["heater_manual"]
     assert set(options["step"]) == {
         "init",
         "general",

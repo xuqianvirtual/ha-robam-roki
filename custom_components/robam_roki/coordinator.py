@@ -39,6 +39,7 @@ from .const import (
     CONF_APP_GUID,
     CONF_COUNTDOWN_AUTO_OFF,
     CONF_HEATER_MQTT,
+    CONF_HEATER_MANUAL,
     CONF_TOKEN_EXPIRES_AT,
     CONF_TOKEN_TYPE,
     COUNTDOWN_COMMAND_GRACE_SECONDS,
@@ -1167,18 +1168,56 @@ class RokiCoordinator(LearnMixin, DataUpdateCoordinator[dict[str, dict[str, Any]
                 self.entry, data={**data, FAULT_HISTORY: histories}
             )
 
+    def _disable_heater_control(self) -> None:
+        if not self._stopping and self.entry.options.get(CONF_HEATER_MANUAL) is True:
+            self.hass.config_entries.async_update_entry(
+                self.entry, options={**self.entry.options, CONF_HEATER_MANUAL: False}
+            )
+
+    def _report_heater(self, guid: str, snapshot: dict[str, Any]) -> None:
+        if self._stopping:
+            return
+        self._record_heater_fault(guid, snapshot)
+        if snapshot.get("fault_code"):
+            self._disable_heater_control()
+        self.async_set_updated_data({guid: snapshot})
+
+    async def async_heater_action(
+        self, guid: str, request: heater_mqtt.Request, *, execute: bool, confirmed: bool,
+    ) -> dict[str, Any]:
+        session = getattr(self, "_heater_session", None)
+        if self._stopping or session is None or self._heater_target() != guid:
+            raise heater_mqtt.ControlError("请先启用单台 HT520 的 TLS 定时查询")
+
+        def enabled() -> bool:
+            return (
+                not self._stopping and self._heater_target() == guid
+                and self._heater_session is session
+                and self.entry.options.get(CONF_HEATER_MANUAL) is True
+            )
+
+        try:
+            return await session.run(
+                self.client, guid, request, execute=execute, confirmed=confirmed,
+                enabled=enabled, report=lambda state: self._report_heater(guid, state),
+            )
+        finally:
+            if session.blocked:
+                self._disable_heater_control()
+
     def async_start_push(self) -> None:
         if not self.enable_sse:
             return
         if guid := self._heater_target():
             if self._mqtt_task is None:
+                self._heater_session = heater_mqtt.ManualSession()
+
                 def report(snapshot: dict[str, Any]) -> None:
-                    self._record_heater_fault(guid, snapshot)
-                    # Replace all fields, including on timeout or disconnection.
-                    self.async_set_updated_data({guid: snapshot})
+                    self._report_heater(guid, snapshot)
 
                 self._mqtt_task = self.hass.async_create_background_task(
-                    heater_mqtt.observe(self.client, guid, report), f"{DOMAIN} HT520"
+                    heater_mqtt.observe(self.client, guid, report, self._heater_session),
+                    f"{DOMAIN} HT520",
                 )
             return
         if self._index().rest_ids and self._sse_task is None:

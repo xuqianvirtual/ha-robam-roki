@@ -1,4 +1,4 @@
-"""Opt-in, single-heater status queries. No actuator or raw-command API."""
+"""Single-heater TLS polling and serialized, opt-in manual actions."""
 
 from __future__ import annotations
 
@@ -9,8 +9,9 @@ from datetime import UTC, datetime
 from typing import Any
 
 from .api import RokiClient, RokiError
+from .heater_control import ControlError, Request, owner_id
 from .heater_probe import eligible
-from .mqtt import GUID_LENGTH, HeaterMqttClient, RokiMqttError, topic_for
+from .mqtt import GUID_LENGTH, HEATER_TLS_PORT, HeaterMqttClient, RokiMqttError, topic_for
 
 INTERVAL = 30
 TIMEOUT = 10
@@ -34,7 +35,7 @@ def target(devices: list[dict[str, Any]]) -> str | None:
     return None
 
 
-def decode(guid: str, payload: bytes) -> Snapshot | None:
+def decode(guid: str, payload: bytes, *, strict: bool = False) -> Snapshot | None:
     """191 replies have a count followed by byte-key, length, value tuples."""
     if not valid_id(guid) or not payload.startswith(guid.encode("ascii") + bytes([191])):
         return None
@@ -55,6 +56,8 @@ def decode(guid: str, payload: bytes) -> Snapshot | None:
             if key in seen or (key in _REQUIRED and size != 1):
                 return None
             seen.add(key)
+            if strict and key in (8, 88) and (size != 1 or body[offset] == 255):
+                return None
             # Optional fields vary with firmware. Never truncate a multi-byte
             # value, carry it forward or substitute zero for a missing field.
             if size == 1 and body[offset] != 255:
@@ -98,7 +101,7 @@ def decode(guid: str, payload: bytes) -> Snapshot | None:
 
 
 class _StatusClient(HeaterMqttClient):
-    """A dedicated session bound to one heater and one immutable read operation."""
+    """Dedicated session. Generic publish is never available to callers."""
 
     def __init__(self, app: str, guid: str) -> None:
         if not valid_id(app) or not valid_id(guid) or app == guid:
@@ -131,15 +134,128 @@ class _StatusClient(HeaterMqttClient):
         )
 
 
+class ManualSession:
+    """Use the poller's connection and fresh reports. Never queue commands."""
+
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+        self.mqtt: _StatusClient | None = None
+        self.blocked = False
+        self.next_write = 0.0
+        self.samples = 0
+
+    async def read(
+        self, mqtt: _StatusClient, report: Callable[[Snapshot], None], *, strict: bool = False,
+    ) -> Snapshot:
+        result = await _query(mqtt, strict=strict)
+        if not mqtt.connected or self.mqtt is not mqtt:
+            return {}
+        if result is None:
+            report({"heater_read": "mqtt_timeout"})
+            return {}
+        if result.get("fault_code"):
+            self.blocked = True
+        self.samples += 1
+        result.update(
+            samples=self.samples, tls_version=mqtt.tls_version, mqtt_port=mqtt.port,
+            last_reply=datetime.now(UTC).isoformat(timespec="seconds"),
+        )
+        report(result)
+        return result
+
+    async def run(
+        self, client: RokiClient, guid: str, request: Request, *,
+        execute: bool, confirmed: bool, enabled: Callable[[], bool],
+        report: Callable[[Snapshot], None],
+    ) -> Snapshot:
+        mqtt = self.mqtt
+        clock = asyncio.get_running_loop().time
+        if self.lock.locked() or clock() < self.next_write:
+            raise ControlError("正在查询或操作过于频繁，请稍后手动检查")
+        if not mqtt or mqtt.guid != guid or not mqtt.connected or client.app_guid_is_local:
+            raise ControlError("没有对应的在线账户连接")
+        if mqtt.tls_version not in ("TLSv1.2", "TLSv1.3") or mqtt.port != HEATER_TLS_PORT:
+            raise ControlError("需要通过验证的 TLS 连接")
+        if execute and (not confirmed or not enabled() or self.blocked):
+            raise ControlError("手动控制未启用、已锁定或缺少现场确认")
+        writer = mqtt._writer
+        if writer is None or client.app_guid != mqtt.app_guid:
+            raise ControlError("连接身份发生变化")
+        async with self.lock:
+            attempted = False
+            verified = False
+            try:
+                async with asyncio.timeout(25):
+                    rows = await client.async_get_devices()
+                    uid = owner_id(rows, guid, client.user_id)
+                    started = clock()
+                    before = await self.read(mqtt, report, strict=True)
+                    request.check(before)
+                    if (
+                        self.mqtt is not mqtt or writer is not mqtt._writer or not mqtt.connected
+                        or client.app_guid != mqtt.app_guid or client.app_guid_is_local
+                        or str(uid) != str(client.user_id) or clock() - started > 4
+                    ):
+                        raise ControlError("连接变化或状态回复延迟")
+                    if not execute or request.matches(before):
+                        return {
+                            "result": "preview" if not execute else "already_at_target",
+                            "sent": False, "state": before["heater_state"],
+                            "flow": before.get("heater_flow_signal", "unknown"),
+                            "enabled": enabled() and not self.blocked,
+                        }
+                    if self.blocked or not enabled() or mqtt._write_lock.locked():
+                        raise ControlError("控制已锁定或通道忙")
+                    # No await between final checks and writer.write. MQTT QoS 0,
+                    # retain=false. Never wait for a replacement session or retry.
+                    topic = topic_for(guid).encode("ascii")
+                    payload = mqtt.app_guid.encode("ascii") + request._body(uid)
+                    body = len(topic).to_bytes(2, "big") + topic + payload
+                    if len(body) >= 128:
+                        raise ControlError("报文长度异常")
+                    async with mqtt._write_lock:
+                        if (
+                            writer is not mqtt._writer or self.mqtt is not mqtt or not mqtt.connected
+                            or not enabled() or self.blocked or clock() - started > 4
+                        ):
+                            raise ControlError("发送前状态变化，已取消")
+                        attempted = True
+                        self.next_write = clock() + 10
+                        writer.write(bytes((0x30, len(body))) + body)
+                        await writer.drain()
+                    for delay in (1, 2):
+                        await asyncio.sleep(delay)
+                        if self.mqtt is not mqtt or mqtt._writer is not writer or not mqtt.connected:
+                            break
+                        after = await self.read(mqtt, report, strict=True)
+                        if self.mqtt is not mqtt or mqtt._writer is not writer or not after:
+                            break
+                        request.check(after)
+                        if request.matches(after):
+                            verified = True
+                            return {"result": "observed_target", "sent": True, "state": after["heater_state"]}
+                    raise ControlError("未确认目标状态")
+            except (OSError, RokiError, RokiMqttError, RuntimeError, ControlError) as err:
+                if attempted:
+                    raise ControlError("已尝试发送，结果未确认。已锁定，请核对机身，勿重复发送") from None
+                if isinstance(err, ControlError):
+                    raise
+                raise ControlError("预检失败，未发送控制指令") from None
+            finally:
+                if attempted and not verified:
+                    self.blocked = True
+
+
 async def observe(
-    client: RokiClient, guid: str, report: Callable[[Snapshot], None]
+    client: RokiClient, guid: str, report: Callable[[Snapshot], None],
+    session: ManualSession | None = None,
 ) -> None:
     """Only accept fresh unicast replies inside a bounded request window."""
     if not valid_id(guid):
         return
     clock = asyncio.get_running_loop().time
     next_poll = 0.0
-    samples = 0
+    session = session or ManualSession()
     while True:
         mqtt = None
         try:
@@ -151,6 +267,7 @@ async def observe(
             mqtt = _StatusClient(app, guid)
             await mqtt.async_start()
             await mqtt.async_wait_connected(20)
+            session.mqtt = mqtt
             while mqtt.connected:
                 if clock() < next_poll:
                     with contextlib.suppress(TimeoutError):
@@ -160,21 +277,13 @@ async def observe(
                 if not mqtt.connected:
                     break
                 next_poll = clock() + INTERVAL
-                snapshot = await _query(mqtt)
-                if not mqtt.connected:
-                    break
-                if snapshot is None:
-                    report({"heater_read": "mqtt_timeout"})
-                else:
-                    samples += 1
-                    snapshot["samples"] = samples
-                    snapshot["tls_version"] = mqtt.tls_version
-                    snapshot["mqtt_port"] = mqtt.port
-                    snapshot["last_reply"] = datetime.now(UTC).isoformat(timespec="seconds")
-                    report(snapshot)
+                async with session.lock:
+                    if mqtt.connected:
+                        await session.read(mqtt, report)
         except (OSError, EOFError, RokiError, RokiMqttError, ValueError, RuntimeError):
             pass
         finally:
+            session.mqtt = None
             if mqtt is not None:
                 with contextlib.suppress(TimeoutError):
                     async with asyncio.timeout(5):
@@ -183,14 +292,14 @@ async def observe(
         await asyncio.sleep(INTERVAL)
 
 
-async def _query(mqtt: _StatusClient) -> Snapshot | None:
+async def _query(mqtt: _StatusClient, *, strict: bool = False) -> Snapshot | None:
     loop = asyncio.get_running_loop()
     deadline = loop.time() + TIMEOUT
     reply: asyncio.Future[Snapshot] = loop.create_future()
 
     def receive(topic: str, payload: bytes) -> None:
         if topic == mqtt.inbox and mqtt.connected and not reply.done() and loop.time() < deadline:
-            result = decode(mqtt.guid, payload)
+            result = decode(mqtt.guid, payload, strict=strict)
             if result is not None:
                 reply.set_result(result)
 
