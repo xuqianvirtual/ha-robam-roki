@@ -36,7 +36,7 @@ from .devices.base import (
     experimental_attributes,
 )
 from .entity import RokiEntity
-from .heater_panel import HeaterPanelEntity, panel_device
+from .heater_panel import panel_device
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -94,7 +94,9 @@ async def async_setup_entry(
     entities: list[ButtonEntity] = []
     for device in coordinator.devices:
         if panel_device(coordinator, device):
-            entities.append(HeaterConfirmation(coordinator, device))
+            from homeassistant.helpers import entity_registry as er
+
+            _retire_heater_confirm(er.async_get(hass), entry.entry_id, device["guid"])
             continue
         driver = get_driver_for_device(coordinator, device)
         entities.extend(
@@ -104,19 +106,13 @@ async def async_setup_entry(
     async_add_entities(entities)
 
 
-class HeaterConfirmation(HeaterPanelEntity, ButtonEntity):
-    """Confirm one local action. Pressing alone never sends a command."""
+def _retire_heater_confirm(registry: Any, entry_id: str, guid: str) -> None:
+    """Remove only this entry's retired 0.9.9 button, including renamed instances."""
+    from .const import DOMAIN
 
-    _attr_translation_key = "heater_confirm"
-
-    @property
-    def icon(self) -> str:
-        if self.coordinator.heater_panel_armed(self._device_id):
-            return "mdi:lock-open-outline"
-        return "mdi:lock-outline"
-
-    async def async_press(self) -> None:
-        await self._submit()
+    entity_id = registry.async_get_entity_id("button", DOMAIN, f"{guid}_heater_confirm")
+    if entity_id and (row := registry.async_get(entity_id)) and row.config_entry_id == entry_id:
+        registry.async_remove(entity_id)
 
 
 class RokiControlButton(RokiEntity, ButtonEntity):

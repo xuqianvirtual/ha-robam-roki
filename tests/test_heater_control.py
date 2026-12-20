@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from custom_components.robam_roki import heater_mqtt as ht
-from custom_components.robam_roki.heater_control import ControlError, PanelApproval, Request, owner_id, panel_state
+from custom_components.robam_roki.heater_control import ControlError, PanelIntent, Request, owner_id, panel_state
 from custom_components.robam_roki.mqtt import topic_for
 
 APP = "RKDRD000000000000"
@@ -57,10 +57,10 @@ def rig(monkeypatch):
         timeout=asyncio.timeout, timeout_at=asyncio.timeout_at, wait_for=asyncio.wait_for,
     ))
 
-    async def call(request, *frames, execute=True, confirmed=True, enabled=True, approval=None):
+    async def call(request, *frames, execute=True, confirmed=True, enabled=True, intent=None):
         replies.extend(frames)
         return await session.run(api, GUID, request, execute=execute, confirmed=confirmed,
-                                 enabled=lambda: enabled, report=states.append, approval=approval)
+                                 enabled=lambda: enabled, report=states.append, intent=intent)
 
     return SimpleNamespace(call=call, states=states, server=server, api=api,
                            session=session, writes=writes)
@@ -116,17 +116,42 @@ async def test_panel_rechecks_fresh_data_before_writing(rig, change):
     state["samples"] = 45
     state["outlet_water_temperature"] = 22
     expires = asyncio.get_running_loop().time() + (-1 if change == "expiry" else 30)
-    approval = PanelApproval("other" if change == "different_device" else GUID,
+    intent = PanelIntent("other" if change == "different_device" else GUID,
                              "admin", panel_state(state), expires)
     before = frame(temperature=42 if change == "temperature" else 41,
                    mode=0 if change == "mode" else 1)
     if change == "unchanged":
-        assert (await rig.call(Request("turn_off"), before, frame(state=0), approval=approval))["sent"]
+        assert (await rig.call(Request("turn_off"), before, frame(state=0), confirmed=False, intent=intent))["sent"]
         assert len(rig.writes) == 1
     else:
         with pytest.raises(ControlError):
-            await rig.call(Request("turn_off"), before, approval=approval)
+            await rig.call(Request("turn_off"), before, intent=intent)
         assert not rig.writes
+
+
+@pytest.mark.parametrize("flow", [None, 3, 255])
+@pytest.mark.parametrize("op", [Request("turn_on"), Request("turn_off"),
+                                Request("set_mode", mode="smart"), Request("set_temperature", 42)])
+async def test_panel_unusable_flow_never_writes(rig, op, flow):
+    state = 0 if op.operation == "turn_on" else 1
+    before = ht.decode(GUID, frame(state=state))
+    intent = PanelIntent(GUID, "admin", panel_state(before), asyncio.get_running_loop().time() + 10)
+    with pytest.raises(ControlError):
+        await rig.call(op, frame(state=state, flow=flow), intent=intent, confirmed=False)
+    assert not rig.writes
+
+
+@pytest.mark.parametrize("op,before,after", [
+    (Request("turn_on"), frame(state=0), frame()),
+    (Request("turn_off"), frame(), frame(state=0)),
+    (Request("set_temperature", 42), frame(), frame(temperature=42)),
+    (Request("set_mode", mode="smart"), frame(), frame(mode=0)),
+])
+async def test_panel_direct_action_needs_no_confirmation(rig, op, before, after):
+    intent = PanelIntent(GUID, "admin", panel_state(ht.decode(GUID, before)),
+                         asyncio.get_running_loop().time() + 10)
+    result = await rig.call(op, before, after, confirmed=False, intent=intent)
+    assert result["sent"] and len(rig.writes) == 1
 
 
 async def test_mode_never_wakes_heater(rig):

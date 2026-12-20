@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from .api import RokiClient, RokiError
-from .heater_control import ControlError, PanelApproval, Request, owner_id
+from .heater_control import ControlError, PanelIntent, Request, owner_id
 from .heater_probe import eligible
 from .mqtt import GUID_LENGTH, HEATER_TLS_PORT, HeaterMqttClient, RokiMqttError, topic_for
 
@@ -167,7 +167,7 @@ class ManualSession:
         self, client: RokiClient, guid: str, request: Request, *,
         execute: bool, confirmed: bool, enabled: Callable[[], bool],
         report: Callable[[Snapshot], None],
-        approval: PanelApproval | None = None,
+        intent: PanelIntent | None = None,
     ) -> Snapshot:
         mqtt = self.mqtt
         clock = asyncio.get_running_loop().time
@@ -177,7 +177,7 @@ class ManualSession:
             raise ControlError("没有对应的在线账户连接")
         if mqtt.tls_version not in ("TLSv1.2", "TLSv1.3") or mqtt.port != HEATER_TLS_PORT:
             raise ControlError("需要通过验证的 TLS 连接")
-        if execute and (not confirmed or not enabled() or self.blocked):
+        if execute and ((intent is None and not confirmed) or not enabled() or self.blocked):
             raise ControlError("手动控制未启用、已锁定或缺少现场确认")
         writer = mqtt._writer
         if writer is None or client.app_guid != mqtt.app_guid:
@@ -191,9 +191,12 @@ class ManualSession:
                     uid = owner_id(rows, guid, client.user_id)
                     started = clock()
                     before = await self.read(mqtt, report, strict=True)
-                    request.check(before)
-                    if approval is not None and not approval.valid(guid, before):
-                        raise ControlError("状态已变化或现场确认已过期，请重新核对")
+                    if intent is None:
+                        request.check(before)
+                    else:
+                        request.check_panel(before)
+                    if intent is not None and not intent.valid(guid, before):
+                        raise ControlError("设备状态已变化或本次操作超时，请重新核对")
                     if (
                         self.mqtt is not mqtt or writer is not mqtt._writer or not mqtt.connected
                         or client.app_guid != mqtt.app_guid or client.app_guid_is_local
@@ -220,7 +223,7 @@ class ManualSession:
                         if (
                             writer is not mqtt._writer or self.mqtt is not mqtt or not mqtt.connected
                             or not enabled() or self.blocked or clock() - started > 4
-                            or (approval is not None and not approval.valid(guid, before))
+                            or (intent is not None and not intent.valid(guid, before))
                         ):
                             raise ControlError("发送前状态变化，已取消")
                         attempted = True

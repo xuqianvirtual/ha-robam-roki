@@ -249,11 +249,6 @@
         "name": "排风"
       }
     },
-    "button": {
-      "heater_confirm": {
-        "name": "现场确认无人用水（30 秒内操作一次）"
-      }
-    },
     "switch": {
       "heater_power": {
         "name": "热水器电源"

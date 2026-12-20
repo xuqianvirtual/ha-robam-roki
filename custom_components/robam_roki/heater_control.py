@@ -35,8 +35,8 @@ def panel_state(snapshot: dict[str, Any]) -> tuple[Any, ...]:
 
 
 @dataclass(frozen=True, slots=True)
-class PanelApproval:
-    """In-memory, single-use approval scoped to a device and administrator."""
+class PanelIntent:
+    """A direct click is tied to a specific device state until the fresh read."""
 
     guid: str
     user_id: str
@@ -121,6 +121,12 @@ class Request:
         if self.operation == "set_mode":
             return snapshot.get("heater_work_mode_code") == MODES[self.mode]
         return True
+
+    def check_panel(self, snapshot: dict[str, Any]) -> None:
+        """Direct controls require an explicit idle flow report."""
+        self.check(snapshot)
+        if snapshot.get("heater_flow_signal") != "zero":
+            raise ControlError("水流未知，设备页已锁定。请在现场核对后使用 HT520 手动动作")
 
     def _body(self, uid: int) -> bytes:
         # The original HT520 mode operation also asserts power on. Never

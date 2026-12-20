@@ -418,24 +418,42 @@ def test_setup_sends_no_commands() -> None:
 HT = {"guid": "HT520012345678901", "dc": "RRSQ", "dt": "HT520", "deviceSource": 0}
 
 
+@pytest.mark.parametrize("owner", ["mine", "other", None])
+def test_ht_panel_removes_only_old_button(monkeypatch, owner):
+    registry = Mock()
+    registry.async_get_entity_id.return_value = "button.renamed" if owner else None
+    registry.async_get.return_value = types.SimpleNamespace(config_entry_id=owner)
+    monkeypatch.setattr(sys.modules["homeassistant.helpers"], "entity_registry",
+                        types.SimpleNamespace(async_get=lambda _: registry), raising=False)
+    entry = _FakeEntry(_FakeCoordinator([HT]))
+    entry.entry_id = "mine"
+    added = []
+    asyncio.run(heater_button.async_setup_entry(None, entry, added.extend))
+    assert not added
+    registry.async_get_entity_id.assert_called_once_with("button", const.DOMAIN, HT["guid"] + "_heater_confirm")
+    if owner == "mine":
+        registry.async_remove.assert_called_once_with("button.renamed")
+    else:
+        registry.async_remove.assert_not_called()
+
+
 def test_ht_panel_registration_and_state_gating():
     c = _FakeCoordinator([HT])
     c.heater_panel_ready = Mock(return_value=True)
-    c.heater_panel_armed = Mock(return_value=False)
-    platforms = [heater_button, heater_switch, number, select]
+    platforms = [heater_switch, number, select]
     entities = []
     for platform in platforms:
         (entity,) = _setup(platform, c)
         entities.append(entity)
-    assert len({entity._attr_unique_id for entity in entities}) == 4
+    assert len({entity._attr_unique_id for entity in entities}) == 3
     assert not c.calls
-    confirm, power, temp, mode = entities
+    power, temp, mode = entities
     state = c.data[HT["guid"]]
     state.update(heater_read="mqtt_ok", heater_online=True, fault_code=0, heater_state="off",
                  heater_recirculation="off", heater_boost_enabled=False, water_heating=False,
                  heater_work_mode_code=1, target_water_temperature=42)
-    assert confirm.available and not power.available and not temp.available and not mode.available
-    c.heater_panel_armed.return_value = True
+    assert not any(e.available for e in entities)
+    state["heater_flow_signal"] = "zero"
     assert power.available and not power.is_on and not mode.available and not temp.available
     state["heater_state"] = "standby"
     assert all(e.available for e in entities)
@@ -459,16 +477,13 @@ def test_ht_panel_registration_and_state_gating():
 
 def test_ht_panel_forwards_explicit_requests_only():
     c = _FakeCoordinator([HT])
-    c.confirm_heater_panel = Mock()
     c.async_panel_action = AsyncMock()
     admin = types.SimpleNamespace(is_active=True, is_admin=True, system_generated=False)
-    entities = [_setup(p, c)[0] for p in (heater_button, heater_switch, number, select)]
+    entities = [_setup(p, c)[0] for p in (heater_switch, number, select)]
     for e in entities:
         e.hass = types.SimpleNamespace(auth=types.SimpleNamespace(async_get_user=AsyncMock(return_value=admin)))
         e._context = types.SimpleNamespace(user_id="one", parent_id=None)
-    confirm, power, temp, mode = entities
-    asyncio.run(confirm.async_press())
-    c.confirm_heater_panel.assert_called_once_with(HT["guid"], "one")
+    power, temp, mode = entities
     c.async_panel_action.assert_not_called()
     asyncio.run(power.async_turn_on())
     asyncio.run(power.async_turn_off())

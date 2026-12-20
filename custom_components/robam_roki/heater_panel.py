@@ -20,7 +20,7 @@ def panel_device(coordinator: Any, device: dict[str, Any]) -> bool:
 
 
 class HeaterPanelEntity(RokiEntity):
-    """Each control requires its own fresh on-site confirmation."""
+    """Direct controls check both the displayed state and a new device reply."""
 
     _attr_has_entity_name = True
 
@@ -36,20 +36,15 @@ class HeaterPanelEntity(RokiEntity):
         )
 
     def allows(self, request: Request) -> bool:
-        if not self.coordinator.heater_panel_armed(self._device_id):
-            return False
         try:
-            request.check(self.properties)
+            request.check_panel(self.properties)
         except ControlError:
             return False
         return True
 
-    async def _submit(self, request: Request | None = None) -> None:
+    async def _submit(self, request: Request) -> None:
         try:
             user_id = await direct_admin(self.hass, getattr(self, "_context", None))
-            if request is None:
-                self.coordinator.confirm_heater_panel(self._device_id, user_id)
-            else:
-                await self.coordinator.async_panel_action(self._device_id, user_id, request)
+            await self.coordinator.async_panel_action(self._device_id, user_id, request)
         except ControlError as error:
             raise HomeAssistantError(str(error)) from None

@@ -249,11 +249,6 @@
         "name": "Exhaust"
       }
     },
-    "button": {
-      "heater_confirm": {
-        "name": "Confirm on site that no hot water is in use (one action within 30 s)"
-      }
-    },
     "switch": {
       "heater_power": {
         "name": "Heater power"
