@@ -35,6 +35,7 @@ from .const import (
     PLATFORMS,
 )
 from .coordinator import RokiCoordinator
+from .heater_probe import MARKER, BroadcastProbe, consume_request, eligible
 from .profiles import (
     SOURCE_BUILTIN,
     SOURCE_USER,
@@ -204,6 +205,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: RokiConfigEntry) -> bool
     await hass.config_entries.async_forward_entry_setups(
         entry, [Platform(platform) for platform in PLATFORMS]
     )
+    # A one-use local opt-in only. The coordinator cancels this task on unload.
+    if (
+        eligible(devices)
+        and coordinator._mqtt_task is None
+        and await hass.async_add_executor_job(consume_request, Path(hass.config.path(MARKER)))
+    ):
+        if client.app_guid and not client.app_guid_is_local:
+            probe = BroadcastProbe(client.app_guid)
+            coordinator._mqtt_task = hass.async_create_background_task(
+                probe.listen(devices[0]["guid"]), "robam_roki HT520 broadcast probe"
+            )
+        else:
+            _LOGGER.warning("HT520_PROBE skipped=no_cloud_app_id")
     return True
 
 
